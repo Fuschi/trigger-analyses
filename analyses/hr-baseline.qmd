@@ -1,0 +1,251 @@
+---
+title: "Heart Rate Baseline"
+subtitle: "Statistical model development"
+format: html
+editor: source
+---
+
+```{r}
+#| message: false
+library(tidyverse)
+
+triggerR <- new.env()
+walk(list.files("R", full.names = TRUE), ~ source(.x, local = triggerR))
+```
+
+## Data preparation
+
+```{r}
+metadata <- triggerR$read_participant_metadata()
+
+hr_data <- triggerR$read_5min(c("smartwatchhigh", "smartwatchlow"), only_mean = TRUE, format = "wide") |>
+  triggerR$drop_future() |>
+  left_join(select(metadata, userId, age, nationality), by = "userId", relationship = "many-to-one") |>
+  filter(between(age, 20, 70), is.finite(heartrate), is.finite(step)) |>
+  arrange(userId, bucket_5min) |>
+  mutate(log_step = log1p(step)) 
+```
+
+## Steps
+
+```{r, fig.width=9, fig.height=3}
+hr_data |>
+  select(heartrate, step, log_step) |>
+  pivot_longer(everything(), names_to = "variable") |>
+  ggplot(aes(x = value, fill = variable)) +
+  geom_histogram(bins = 50, color = "darkgray") +
+  facet_wrap(~variable, scales = "free") + 
+  theme_bw() + theme(legend.position = "top")
+```
+
+### Linear model
+
+```{r}
+m_lm <- lm(heartrate ~ log_step, data = hr_data)
+summary(m_lm)
+```
+
+The linear model shows a positive association between log-transformed steps and heart rate, explaining approximately 32.7% of the observed variability (R² = 0.327). The residual standard error is 12.49 bpm.
+
+#### Linear model diagnostics
+
+```{r, fig.width=11, fig.height=8}
+local({
+  set.seed(42)
+  idx <- sample.int(nobs(m_lm), 10000)
+
+  log_step_bins <- hr_data |>
+    mutate(log_step_bin = floor(log_step / 0.25) * 0.25) |>
+    group_by(log_step_bin) |>
+    summarise(hr_mean = mean(heartrate), n = n(), .groups = "drop")
+
+  x <- hr_data |>
+  mutate(resid = as.numeric(residuals(m_lm))) |>
+  group_by(userId) |>
+  mutate(resid = resid - mean(resid)) |>
+  ungroup() |>
+  arrange(userId, bucket_5min)
+
+  acf_tbl <- map_dfr(1:12, \(k) {
+    previous <- dplyr::lag(x$resid, k)
+    idx_k <- which(x$userId == dplyr::lag(x$userId, k) &
+                     as.numeric(difftime(x$bucket_5min, dplyr::lag(x$bucket_5min, k), units = "mins")) == 5 * k)
+    tibble(lag_min = 5 * k, correlation = cor(x$resid[idx_k], previous[idx_k]), n = length(idx_k))
+  })
+  
+  op <- par(mfrow = c(2, 2), mar = c(4, 4, 2, 1))
+
+  plot(fitted(m_lm)[idx], residuals(m_lm)[idx], pch = 16, cex = 0.3, main = "Residuals vs Fitted", xlab = "Fitted HR", ylab = "Residuals")
+  abline(h = 0, col = "red")
+
+  qqnorm(residuals(m_lm)[idx], pch = 16, cex = 0.3, main = "Normal Q-Q")
+  qqline(residuals(m_lm)[idx], col = "red")
+
+  plot(log_step_bins$log_step_bin, log_step_bins$hr_mean, type = "b", pch = 16, cex = 0.6, main = "Linearity", xlab = "log_step", ylab = "Mean HR (bpm)")
+  abline(m_lm, col = "red", lwd = 2)
+
+  plot(acf_tbl$lag_min, acf_tbl$correlation, type = "b", pch = 16, main = "Residual autocorrelation", xlab = "Lag (minutes)", ylab = "Residual correlation")
+  abline(h = 0, col = "red", lty = 2)
+
+  par(op)
+})
+```
+
+**Model diagnostics.** The relationship between log-transformed steps and heart rate is approximately linear across most of the observed range, although deviations appear at very high activity levels. The residuals show a wide spread, particularly at zero steps, and the Q-Q plot indicates deviations from normality, especially in the upper tail. Strong temporal autocorrelation remains, decreasing from approximately 0.74 at 5 minutes to 0.47 at 60 minutes.
+
+The activity alone is insufficient to describe heart rate variability. We will consider individual differences and temporal patterns.
+
+### Generalized Additive Model
+
+```{r}
+m_gam <- mgcv::bam(heartrate ~ s(log_step), data = hr_data, method = "fREML", discrete = TRUE)
+
+print("~~~~ summary ~~~~")
+summary(m_gam)
+print("~~~~  check  ~~~~")
+mgcv::k.check(m_gam)
+```
+
+**LM vs GAM.** Allowing a nonlinear relationship between log-transformed steps and heart rate provides only a marginal improvement in model fit (R²: 0.327 to 0.335), with a small reduction in residual error (12.49 to approximately 12.41 bpm). The basis-dimension check does not indicate an obvious problem with the selected smooth. Linear effect of log-transformed steps may be sufficient. 
+
+## UserId
+
+Include participant-specific random intercepts to account for differences in baseline HR at the same activity level.
+
+```{r}
+hr_data <- hr_data |> mutate(userId = factor(userId))
+
+m_gam_user <- mgcv::bam(heartrate ~ log_step + s(userId, bs = "re"),
+                        data = hr_data, method = "fREML", discrete = TRUE)
+summary(m_gam_user)
+```
+
+Participant-specific random intercepts substantially improve model fit (R²: 32.7% → 41.8%; residual SD: 12.49 → 11.62 bpm). The effect of log-transformed steps remains relatively stable. Individual differences account for a substantial proportion of HR variability.
+
+## Hour of day
+
+Include a cyclic smooth for hour of day to account for daily HR patterns, while retaining activity and participant-specific effects.
+
+```{r}
+hr_data <- hr_data |>
+  mutate(hour = as.numeric(format(bucket_5min, "%H")) + as.numeric(format(bucket_5min, "%M")) / 60)
+
+m_gam_hour <- mgcv::bam(heartrate ~ log_step + s(userId, bs = "re") + s(hour, bs = "cc", k = 12),
+                       data = hr_data, knots = list(hour = c(0, 24)), method = "fREML", discrete = TRUE)
+
+print("~~~~ summary ~~~~")
+summary(m_gam_hour)
+
+print("~~~~  check  ~~~~")
+mgcv::k.check(m_gam_hour)
+```
+
+Adding hour of day improves model fit (R²: 41.8% → 49.8%; residual SD: 11.62 → 10.78 bpm). The log-step coefficient decreases from 4.10 to 3.30, suggesting that part of the activity–HR association overlaps with daily patterns.
+
+```{r}
+# select = 2: plot the second smooth term (hour of day)
+# shade = TRUE: show the approximate 95% confidence band
+plot(m_gam_hour, select = 2, shade = TRUE, xlab = "Hour of day", ylab = "Effect on HR (bpm)")
+```
+
+## Residual autocorrelation
+
+Compare within-participant residual autocorrelation before and after including hour of day, using consecutive 5-minute observations.
+
+```{r}
+#| fig.width: 9
+#| fig.height: 4
+local({
+  x <- hr_data |>
+    transmute(userId, bucket_5min, user = as.numeric(residuals(m_gam_user)),
+              user_hour = as.numeric(residuals(m_gam_hour))) |>
+    group_by(userId) |>
+    mutate(across(c(user, user_hour), ~ .x - mean(.x))) |>
+    ungroup() |>
+    arrange(userId, bucket_5min)
+
+  acf_tbl <- map(1:12, \(k) {
+    idx <- which(x$userId == dplyr::lag(x$userId, k) &
+                 as.numeric(difftime(x$bucket_5min, dplyr::lag(x$bucket_5min, k), units = "mins")) == 5 * k)
+    tibble(lag_min = 5 * k, user = cor(x$user[idx], dplyr::lag(x$user, k)[idx]),
+           user_hour = cor(x$user_hour[idx], dplyr::lag(x$user_hour, k)[idx]))
+  }) |> bind_rows()
+
+  print(acf_tbl |> filter(lag_min %in% c(5, 15, 30, 60)))
+
+  acf_tbl |>
+    pivot_longer(-lag_min, names_to = "model", values_to = "correlation") |>
+    ggplot(aes(lag_min, correlation, color = model)) +
+    geom_line() + geom_point() +
+    labs(x = "Lag (minutes)", y = "Residual correlation", color = "Model") +
+    theme_bw()
+})
+```
+
+
+## AR(1) residual correlation
+
+Account for temporal correlation between consecutive 5-minute observations, restarting the AR(1) process at participant boundaries and recording gaps.
+
+```{r}
+# Identify new sequences: participant change or gap != 5 minutes
+hr_data <- hr_data |>
+  arrange(userId, bucket_5min) |>
+  mutate(AR.start = is.na(lag(userId)) | userId != lag(userId) |
+           as.numeric(difftime(bucket_5min, lag(bucket_5min), units = "mins")) != 5)
+
+# Estimate lag-1 correlation from the previous model residuals
+rho_5 <- local({
+  r <- as.numeric(residuals(m_gam_hour))
+  idx <- which(!hr_data$AR.start)
+  cor(r[idx], r[idx - 1L])
+})
+
+rho_5
+
+# Fit the same model with AR(1) residual correlation
+m_gam_ar <- mgcv::bam(heartrate ~ log_step + s(userId, bs = "re") + s(hour, bs = "cc", k = 12),
+                      data = hr_data, knots = list(hour = c(0, 24)),
+                      rho = rho_5, AR.start = hr_data$AR.start,
+                      method = "fREML", discrete = TRUE)
+
+summary(m_gam_ar)
+```
+
+AR(1) accounts for short-term dependence between consecutive residuals without adding predictors. The correlation parameter is estimated from the previous model, and the temporal process is restarted after recording gaps. Model adequacy will be assessed using standardized residual autocorrelation.
+
+
+### AR(1) diagnostics
+
+Compare residual autocorrelation before and after AR(1) correction, using standardized residuals from the AR(1) model.
+
+```{r}
+#| fig.width: 9
+#| fig.height: 4
+local({
+  x <- hr_data |>
+    transmute(userId, bucket_5min, before = as.numeric(residuals(m_gam_hour)),
+              after = as.numeric(m_gam_ar$std.rsd)) |>
+    group_by(userId) |>
+    mutate(across(c(before, after), ~ .x - mean(.x))) |>
+    ungroup() |>
+    arrange(userId, bucket_5min)
+
+  acf_tbl <- map(1:12, \(k) {
+    idx <- which(x$userId == dplyr::lag(x$userId, k) &
+                   as.numeric(difftime(x$bucket_5min, dplyr::lag(x$bucket_5min, k), units = "mins")) == 5 * k)
+    tibble(lag_min = 5 * k, before = cor(x$before[idx], dplyr::lag(x$before, k)[idx]),
+           after = cor(x$after[idx], dplyr::lag(x$after, k)[idx]))
+  }) |> bind_rows()
+
+  print(acf_tbl |> filter(lag_min %in% c(5, 15, 30, 60)))
+
+  acf_tbl |>
+    pivot_longer(-lag_min, names_to = "model", values_to = "correlation") |>
+    ggplot(aes(lag_min, correlation, color = model)) +
+    geom_line() + geom_point() +
+    labs(x = "Lag (minutes)", y = "Residual correlation", color = "Model") +
+    theme_bw()
+})
+```
+
