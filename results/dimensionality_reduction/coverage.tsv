@@ -1,0 +1,10 @@
+block	family	available_buckets_n	complete_buckets_n	retained_pct	available_participants_n	complete_participants_n
+environmental	environmental	159923	154551	96.64088342514836	191	191
+physiological	physiological	476595	20284	4.2560245071811496	221	108
+physiological_without_oxygens	physiological	476595	95533	20.044901855873434	221	119
+physiological_without_breathrate	physiological	476595	50483	10.592431729246005	221	189
+physiological_without_oxygens_breathrate	physiological	476595	217915	45.723308049811685	221	210
+combined	combined	506824	6165	1.2163985920161633	228	82
+combined_without_oxygens	combined	506824	36003	7.1036493930832005	228	97
+combined_without_breathrate	combined	506824	10942	2.158934857070699	228	132
+combined_without_oxygens_breathrate	combined	506824	61134	12.062175429734976	228	167

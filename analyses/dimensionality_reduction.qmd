@@ -1,303 +1,168 @@
 ---
-title: "dimensionality_reduction"
+title: "Dimensionality reduction"
 editor: source
 ---
 
 ```{r}
-#| include: false
-
-knitr::opts_knit$set(
-  root.dir = "/home/PERSONALE/alessandro.fuschi2/TRIGGER/trigger-analyses")
-```
-
-```{r}
 #| message: false
-
 library(tidyverse)
 
 triggerR <- new.env()
-walk(c("R/read_data.R", "R/remove_future_observations.R",
-       "R/transform_means.R"),
-     ~ source(.x, local = triggerR))
+walk(list.files("R", pattern = "\\.R$", full.names = TRUE), ~ source(.x, local = triggerR))
 
-accounts <- triggerR$read_trigger_accounts() %>%
-  select(userId, nationality)
+results_dir <- "results/dimensionality_reduction"
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
 
-if (!exists("trigger_hourly_wide_tans")){
-  trigger_hourly_wide_tans <- triggerR$read_hourly(format = "wide",
-                                                  only_mean = TRUE,
-                                                  min_5min = 6) %>%
-    triggerR$drop_future() %>%
-    triggerR$transform_means() %>%
-    pluck("data") %>%
-    select(-starts_with(c("accuracy", "longitude", "latitude"))) %>%
-    select(-ends_with("5min_n"))
-  }
+accounts <- triggerR$read_trigger_accounts(columns = c("userId", "nationality")) |>
+  mutate(nationality = replace_na(na_if(str_trim(nationality), ""), "Unknown"))
 
-env_vars <- c("particle_PC1", "particle_PC2", "temperature", "humidity",
-              "pressure", "sound", "light")
-phy_vars <- c("heartrate", "breathrate", "bodytemp", "skintemp", "step",
-              "bplow", "bphigh", "oxygens")
+min_5min <- 6L
+if(!exists("trigger_hourly_wide_6")) trigger_hourly_wide_6 <- triggerR$read_hourly(
+  tables = c("myair", "smartwatchlow", "smartwatchhigh"), format = "wide", only_mean = TRUE, min_5min = min_5min)
+
+trigger_hourly <- trigger_hourly_wide_6 |>
+  triggerR$drop_future() |>
+  filter(as.Date(hour_ts, tz = "UTC") > as.Date("2025-03-01"),
+         as.Date(hour_ts, tz = "UTC") < as.Date(Sys.time(), tz = "UTC")) |>
+  select(-ends_with("5min_n")) |>
+  triggerR$transform_means() |>
+  pluck("data")
+
+env_vars <- c("particle_PC1", "particle_PC2", "temperature", "humidity", "pressure", "sound", "light")
+phy_vars <- c("heartrate", "breathrate", "bodytemp", "skintemp", "step", "bplow", "bphigh", "oxygens")
+phy_vars_filt <- setdiff(phy_vars, c("oxygens", "breathrate"))
 ```
 
+Hourly means require at least six valid five-minute buckets per variable. Particle measurements are summarized by two PCA components; light and steps are log1p-transformed. No participant-specific centering is applied.
+
+## Data completeness
+
+Completeness is evaluated within each variable family using a fixed denominator: participant-hours with at least one finite measurement in the full environmental, physiological or combined block. Reduced variable sets retain the same denominator as their corresponding full block.
+
 ```{r}
-coverage <- list(
+variable_sets <- list(
   environmental = env_vars,
   physiological = phy_vars,
   physiological_without_oxygens = setdiff(phy_vars, "oxygens"),
   physiological_without_breathrate = setdiff(phy_vars, "breathrate"),
-  physiological_without_oxygens_breathrate = setdiff(phy_vars, c("oxygens", "breathrate")),
+  physiological_without_oxygens_breathrate = phy_vars_filt,
   combined = c(env_vars, phy_vars),
   combined_without_oxygens = c(env_vars, setdiff(phy_vars, "oxygens")),
-  combined_without_oxygens_breathrate = c(env_vars, setdiff(phy_vars, c("oxygens", "breathrate")))) %>%
-  imap(\(vars, block) {
-    available <- trigger_hourly_wide_tans |> filter(if_any(all_of(vars), is.finite))
-    complete <- available |> filter(if_all(all_of(vars), is.finite))
+  combined_without_breathrate = c(env_vars, setdiff(phy_vars, "breathrate")),
+  combined_without_oxygens_breathrate = c(env_vars, phy_vars_filt))
 
-    tibble(
-      block = block,
-      available_buckets_n = nrow(available), complete_buckets_n = nrow(complete),
-      retained_pct = 100 * nrow(complete) / nrow(available),
-      available_participants_n = n_distinct(available$userId),
-      complete_participants_n = n_distinct(complete$userId)
-    )}) |> list_rbind()
+reference_sets <- list(environmental = env_vars, physiological = phy_vars, combined = c(env_vars, phy_vars))
+coverage <- imap(variable_sets, \(vars, block) {
+  family <- sub("_without_.*$", "", block)
+  available <- trigger_hourly |> filter(if_any(all_of(reference_sets[[family]]), is.finite))
+  complete <- available |> filter(if_all(all_of(vars), is.finite))
+  tibble(block, family, available_buckets_n = nrow(available), complete_buckets_n = nrow(complete),
+         retained_pct = 100 * nrow(complete) / nrow(available),
+         available_participants_n = n_distinct(available$userId), complete_participants_n = n_distinct(complete$userId))
+}) |> list_rbind()
+
+write_tsv(coverage, file.path(results_dir, "coverage.tsv"))
+coverage
 ```
 
 ```{r}
-#| fig-width: 6
-#| fig-height: 3
-#| fig-cap: Percentage of complete hourly observations across variable sets. Environmental data show high completeness (96.5%), while excluding oxygen saturation and respiratory rate substantially improves physiological completeness (48.3%) and combined completeness (11.1%).
+#| fig-width: 9
+#| fig-height: 4.5
+#| fig-cap: "Percentage of complete participant-hours across variable sets, using a fixed denominator within each family."
 
-coverage |>
+p <- coverage |>
   mutate(block = factor(block, levels = rev(block))) |>
-  ggplot(aes(retained_pct, block, fill = block)) +
+  ggplot(aes(retained_pct, block, fill = family)) +
   geom_col(show.legend = FALSE) +
   geom_text(aes(label = sprintf("%.1f%%", retained_pct)), hjust = -0.15, size = 3.5) +
-  ggqualpal::scale_fill_qualpal() +
+  scale_fill_brewer(palette = "Set2") +
   scale_x_continuous(limits = c(0, 110), breaks = seq(0, 100, 20)) +
-  labs(x = "Complete observations (%)", y = NULL) +
+  scale_y_discrete(labels = \(x) str_replace_all(x, "_", " ")) +
+  labs(x = "Complete participant-hours (%)", y = NULL) +
   theme_bw() +
-  theme(panel.grid.major.y = element_blank(),
-        panel.grid.minor = element_blank())
+  theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "coverage.png"), p, width = 9, height = 4.5, dpi = 300)
+p
+```
+
+### Variable exclusion
+
+```{r}
+exclusion_summary <- map(phy_vars, \(excluded) {
+  complete <- trigger_hourly |> filter(if_all(all_of(setdiff(phy_vars, excluded)), is.finite))
+  tibble(excluded, complete_buckets_n = nrow(complete), participants_n = n_distinct(complete$userId))
+}) |> list_rbind()
+
+phy_baseline <- coverage |> filter(block == "physiological") |> pull(complete_buckets_n)
+
+write_tsv(exclusion_summary, file.path(results_dir, "physiological_variable_exclusion.tsv"))
+exclusion_summary
 ```
 
 ```{r}
 #| fig-width: 8
 #| fig-height: 4.5
-#| fig-caption: Number of complete hourly observations after excluding each physiological variable individually. Oxygen saturation (oxygens) and respiratory rate (breathrate) are the main limiting variables, increasing complete observations from 16,977 to 81,364 and 46,878, respectively, when excluded.
+#| fig-cap: "Complete physiological participant-hours after excluding each variable individually. The dashed line indicates completeness with all physiological variables."
 
-map(phy_vars, \(excluded) {
-  complete <- trigger_hourly_wide_tans |>
-    filter(if_all(all_of(setdiff(phy_vars, excluded)), is.finite))
-
-  tibble(excluded = excluded, complete_buckets_n = nrow(complete),
-         participants_n = n_distinct(complete$userId))
-}) |>
-  list_rbind() |>
-  ggplot(aes(complete_buckets_n, fct_reorder(excluded, complete_buckets_n), fill = excluded)) +
-  geom_col(show.legend = FALSE) +
+p <- ggplot(exclusion_summary, aes(complete_buckets_n, fct_reorder(excluded, complete_buckets_n))) +
+  geom_col(fill = "#0072B2") +
+  geom_vline(xintercept = phy_baseline, linetype = "dashed", colour = "grey35") +
   geom_text(aes(label = scales::label_comma()(complete_buckets_n)), hjust = -0.15, size = 3.5) +
-  scale_fill_brewer(palette = "Set1") +
-  scale_x_continuous(expand = expansion(mult = c(0, 0.15))) +
-  labs(x = "Complete hourly observations", y = "Excluded variable") +
+  scale_x_continuous(labels = scales::label_comma(), expand = expansion(mult = c(0, 0.18))) +
+  labs(x = "Complete participant-hours", y = "Excluded variable") +
   theme_bw() +
   theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "physiological_variable_exclusion.png"), p, width = 8, height = 4.5, dpi = 300)
+p
 ```
 
-```{r}
-phy_vars_filt <- setdiff(phy_vars, c("oxygens","breathrate"))
-```
+## Physiological dimensionality reduction
+
+Oxygen saturation and respiratory rate are excluded from the physiological embedding to improve data completeness. PCA and UMAP use the same complete-case variable set.
 
 ```{r}
-phy_complete <- trigger_hourly_wide_tans |>
+phy_complete <- trigger_hourly |>
   select(userId, hour_ts, all_of(phy_vars_filt)) |>
   filter(if_all(all_of(phy_vars_filt), is.finite))
 
 variance_summary <- map(phy_vars_filt, \(variable) {
   x <- phy_complete[[variable]]
-  tibble(variable, mean = mean(x), median = median(x), variance = var(x), 
-         sd = sd(x), iqr = IQR(x), distinct_n = n_distinct(x))
+  tibble(variable, mean = mean(x), median = median(x), variance = var(x), sd = sd(x),
+         iqr = IQR(x), distinct_n = n_distinct(x))
 }) |> list_rbind()
 
 variance_summary
 ```
 
-## Physiological PCA
-
-PCA of five-minute physiological and activity means. Variables are standardized; steps are already log-transformed. No participant-specific centering is applied.
+### PCA
 
 ```{r}
-phy_pca <- phy_complete |>
-  select(all_of(phy_vars_filt)) |>
-  prcomp(center = TRUE, scale. = TRUE)
+phy_pca <- phy_complete |> select(all_of(phy_vars_filt)) |> prcomp(center = TRUE, scale. = TRUE)
 
-phy_variance <- tibble(
-  component = factor(paste0("PC", seq_along(phy_pca$sdev))),
-  variance = phy_pca$sdev^2 / sum(phy_pca$sdev^2)
-) |> mutate(cumulative = cumsum(variance))
-```
+phy_variance <- tibble(component = factor(colnames(phy_pca$rotation), levels = colnames(phy_pca$rotation)),
+                       variance = phy_pca$sdev^2 / sum(phy_pca$sdev^2)) |>
+  mutate(cumulative = cumsum(variance))
 
-### Explained variance
-
-```{r}
-#| fig-width: 6
-#| fig-height: 3
-
-ggplot(phy_variance, aes(component, variance)) +
-  geom_col(fill = "#0072B2") +
-  geom_line(aes(y = cumulative, group = 1), colour = "#D55E00") +
-  geom_point(aes(y = cumulative), colour = "#D55E00", size = 2) +
-  scale_y_continuous(labels = scales::label_percent(), limits = c(0, 1)) +
-  labs(x = NULL, y = "Explained variance") +
-  theme_bw() +
-  theme(panel.grid.minor = element_blank())
-```
-
-### Loadings
-
-Weights of each variable in the first three components.
-
-```{r}
-phy_loadings <- phy_pca$rotation[, 1:3] |>
+phy_loadings <- phy_pca$rotation |>
   as_tibble(rownames = "variable") |>
   pivot_longer(-variable, names_to = "component", values_to = "loading") |>
   mutate(variable = factor(variable, levels = rev(phy_vars_filt)))
+
+phy_scores <- bind_cols(phy_complete, as_tibble(phy_pca$x[, 1:2, drop = FALSE]))
+
+write_tsv(phy_variance, file.path(results_dir, "physiological_pca_variance.tsv"))
+write_tsv(phy_loadings, file.path(results_dir, "physiological_pca_loadings.tsv"))
 ```
 
-```{r}
-#| fig-width: 7
-#| fig-height: 2.5
-
-ggplot(phy_loadings, aes(loading, variable, fill = component)) +
-  geom_col(show.legend = FALSE) +
-  geom_vline(xintercept = 0, colour = "grey40") +
-  facet_wrap(~ component, nrow = 1) +
-  scale_fill_brewer(palette = "Set1") +
-  labs(x = "Loading", y = NULL) +
-  theme_bw() +
-  theme(panel.grid.major.y = element_blank(),
-        panel.grid.minor = element_blank())
-```
-
-```{r}
-#| fig-width: 5
-#| fig-height: 5
-
-factoextra::fviz_pca_biplot(
-  phy_pca,
-  geom.ind = "point",
-  col.ind = "#0072B2",
-  alpha.ind = 0.05,
-  pointsize = 0.1,
-  col.var = "#B2182B",
-  label = "var",
-  repel = TRUE,
-  ggtheme = theme_bw())
-```
-
-```{r}
-phy_scores <- phy_complete |>
-  select(userId, hour_ts) |>
-  bind_cols(as_tibble(phy_pca$x[, 1:2]))
-```
-
-```{r}
-ggplot(phy_scores, aes(PC1, PC2)) +
-  geom_bin_2d(bins = 100) +
-  scale_fill_viridis_c(trans = "sqrt") +
-  coord_equal() +
-  labs(x = "PC1", y = "PC2", fill = "Observations") +
-  theme_bw() +
-  theme(panel.grid.minor = element_blank())
-```
-
-```{r}
-phy_scores |>
-  left_join(
-    phy_complete |>
-      select(userId, hour_ts, step, bodytemp, skintemp),
-    by = c("userId", "hour_ts"),
-    relationship = "one-to-one"
-  ) |>
-  ggplot(aes(PC1, PC2)) +
-  geom_bin_2d(bins = 80) +
-  facet_wrap(~ if_else(step == 0, "No recorded steps", "Recorded steps")) +
-  scale_fill_viridis_c(trans = "sqrt") +
-  coord_equal() +
-  labs(fill = "Observations") +
-  theme_bw()
-```
-
-```{r}
-set.seed(42)
-umap_data <- phy_complete |> slice_sample(n = min(50000, nrow(phy_complete)))
-umap_input <- umap_data |> select(all_of(phy_vars_filt)) |> scale()
-
-phy_umap <- uwot::umap(umap_input, n_neighbors = 30, min_dist = 0.2,
-                      metric = "euclidean", n_threads = 4, n_sgd_threads = 1)
-
-umap_scores <- umap_data |>
-  mutate(UMAP1 = phy_umap[, 1], UMAP2 = phy_umap[, 2],
-         activity = if_else(step == 0, "No recorded steps", "Recorded steps"))
-```
-
-```{r}
-#| fig-width: 10
-#| fig-height: 7
-
-ggplot(umap_scores, aes(UMAP1, UMAP2, color = activity)) +
-  geom_point(alpha = 0.25, size = 0.4) +
-  scale_colour_manual(values = c(
-    "No recorded steps" = "#0072B2",
-    "Recorded steps" = "#D55E00")) +
-  coord_equal() +
-  labs(x = "UMAP 1", y = "UMAP 2", colour = NULL) +
-  theme_bw() +
-  theme(legend.position = "top", panel.grid.minor = element_blank())
-```
-
-```{r}
-#| fig-width: 16
-#| fig-height: 12
-
-plots <- map(phy_vars_filt, \(variable)
-  ggplot(umap_scores, aes(UMAP1, UMAP2, colour = .data[[variable]])) +
-    geom_point(size = 0.25, alpha = 0.5) +
-    scale_colour_gradientn(colours = rev(RColorBrewer::brewer.pal(11, "Spectral"))) +
-    coord_equal() +
-    labs(title = variable, x = "UMAP 1", y = "UMAP 2",
-         colour = if (variable == "step") "log1p(step)" else "Value") +
-    theme_bw() +
-    theme(panel.grid.minor = element_blank()))
-
-patchwork::wrap_plots(plots, ncol = 3)
-```
-
-
-## Environmental PCA
-
-```{r}
-env_complete <- trigger_hourly_wide_tans |>
-  select(userId, hour_ts, all_of(env_vars)) |>
-  filter(if_all(all_of(env_vars), is.finite))
-
-env_pca <- env_complete |>
-  select(all_of(env_vars)) |>
-  prcomp(center = TRUE, scale. = TRUE)
-
-env_variance <- tibble(
-  component = factor(paste0("PC", seq_along(env_pca$sdev))),
-  variance = env_pca$sdev^2 / sum(env_pca$sdev^2)
-) |> mutate(cumulative = cumsum(variance))
-```
-
-### Explained variance
+#### Explained variance
 
 ```{r}
 #| fig-width: 6
 #| fig-height: 3
 
-ggplot(env_variance, aes(component, variance)) +
+p <- ggplot(phy_variance, aes(component, variance)) +
   geom_col(fill = "#0072B2") +
   geom_line(aes(y = cumulative, group = 1), colour = "#D55E00") +
   geom_point(aes(y = cumulative), colour = "#D55E00", size = 2) +
@@ -305,83 +170,268 @@ ggplot(env_variance, aes(component, variance)) +
   labs(x = NULL, y = "Explained variance") +
   theme_bw() +
   theme(panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "physiological_pca_variance.png"), p, width = 6, height = 3, dpi = 300)
+p
 ```
 
-### Loadings
+#### Loadings
 
 ```{r}
-env_loadings <- env_pca$rotation[, 1:3] |>
-  as_tibble(rownames = "variable") |>
-  pivot_longer(-variable, names_to = "component", values_to = "loading") |>
-  mutate(variable = factor(variable, levels = rev(env_vars)))
-```
-
-```{r}
-#| fig-width: 6
+#| fig-width: 8
 #| fig-height: 3
 
-ggplot(env_loadings, aes(loading, variable, fill = component)) +
+p <- phy_loadings |>
+  filter(component %in% c("PC1", "PC2", "PC3")) |>
+  ggplot(aes(loading, variable, fill = component)) +
   geom_col(show.legend = FALSE) +
   geom_vline(xintercept = 0, colour = "grey40") +
-  facet_wrap(~ component, nrow = 1) +
+  facet_wrap(~component, nrow = 1) +
   scale_fill_brewer(palette = "Set1") +
   labs(x = "Loading", y = NULL) +
   theme_bw() +
   theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "physiological_pca_loadings.png"), p, width = 8, height = 3, dpi = 300)
+p
 ```
 
-```{r}
-env_scores <- env_complete |>
-  select(userId, hour_ts) |>
-  bind_cols(as_tibble(env_pca$x[, 1:2]))
-```
+#### Scores and activity
 
 ```{r}
-#| fig-width: 8
+#| fig-width: 7
 #| fig-height: 6
 
-ggplot(env_scores, aes(PC1, PC2)) +
+p <- ggplot(phy_scores, aes(PC1, PC2)) +
   geom_bin_2d(bins = 100) +
   scale_fill_viridis_c(trans = "sqrt") +
   coord_equal() +
   labs(x = "PC1", y = "PC2", fill = "Observations") +
   theme_bw() +
   theme(panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "physiological_pca_scores.png"), p, width = 7, height = 6, dpi = 300)
+p
 ```
 
 ```{r}
+#| fig-width: 10
+#| fig-height: 5
+
+p <- phy_scores |>
+  mutate(activity = if_else(step == 0, "No recorded steps", "Recorded steps")) |>
+  ggplot(aes(PC1, PC2)) +
+  geom_bin_2d(bins = 80) +
+  facet_wrap(~activity) +
+  scale_fill_viridis_c(trans = "sqrt") +
+  coord_equal() +
+  labs(x = "PC1", y = "PC2", fill = "Observations") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "physiological_pca_activity.png"), p, width = 10, height = 5, dpi = 300)
+p
+```
+
+### UMAP
+
+UMAP is fitted on up to 50,000 randomly sampled complete participant-hours, with standardized variables and Euclidean distance. Sampling is at the observation level, not balanced by participant.
+
+```{r}
 set.seed(42)
+phy_umap_data <- phy_complete |> slice_sample(n = min(50000, nrow(phy_complete)))
+phy_umap_input <- phy_umap_data |> select(all_of(phy_vars_filt)) |> scale()
 
-robust_scale <- function(x) {
-  (x - median(x, na.rm = TRUE)) / IQR(x, na.rm = TRUE)
-}
-
-env_umap_data <- env_complete |> slice_sample(n = min(50000, nrow(env_complete)))
-env_umap_input <- env_umap_data |> select(all_of(env_vars)) |> scale()
-
-set.seed(42)
-env_umap <- uwot::umap(env_umap_input, n_neighbors = 30, min_dist = 0.2,
+phy_umap <- uwot::umap(phy_umap_input, n_neighbors = 30, min_dist = 0.2,
                        metric = "euclidean", n_threads = 4, n_sgd_threads = 1)
 
-env_umap_scores <- env_umap_data |>
-  mutate(UMAP1 = env_umap[, 1], UMAP2 = env_umap[, 2])
+phy_umap_scores <- phy_umap_data |>
+  mutate(UMAP1 = phy_umap[, 1], UMAP2 = phy_umap[, 2]) |>
+  left_join(accounts, by = "userId", relationship = "many-to-one") |>
+  mutate(nationality = replace_na(nationality, "Unknown"))
 ```
 
+#### Density
+
 ```{r}
-#| fig-width: 8
+#| fig-width: 7
 #| fig-height: 6
 
-ggplot(env_umap_scores, aes(UMAP1, UMAP2)) +
+p <- ggplot(phy_umap_scores, aes(UMAP1, UMAP2)) +
   geom_bin_2d(bins = 100) +
   scale_fill_viridis_c(trans = "sqrt") +
   coord_equal() +
   labs(x = "UMAP 1", y = "UMAP 2", fill = "Observations") +
   theme_bw() +
   theme(panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "physiological_umap_density.png"), p, width = 7, height = 6, dpi = 300)
+p
 ```
 
+#### Variable gradients
+
 ```{r}
-#| fig-width: 16
+#| fig-width: 15
+#| fig-height: 8
+
+plots <- map(phy_vars_filt, \(variable)
+  ggplot(phy_umap_scores, aes(UMAP1, UMAP2, colour = .data[[variable]])) +
+    geom_point(size = 0.25, alpha = 0.5) +
+    scale_colour_gradientn(colours = rev(RColorBrewer::brewer.pal(11, "Spectral"))) +
+    coord_equal() +
+    labs(title = variable, x = "UMAP 1", y = "UMAP 2", colour = if (variable == "step") "log1p(step)" else "Value") +
+    theme_bw() +
+    theme(panel.grid.minor = element_blank()))
+
+p <- patchwork::wrap_plots(plots, ncol = 3)
+ggsave(file.path(results_dir, "physiological_umap_variables.png"), p, width = 15, height = 8, dpi = 300)
+p
+```
+
+#### Nationality
+
+```{r}
+#| fig-width: 8
+#| fig-height: 6
+
+p <- ggplot(phy_umap_scores, aes(UMAP1, UMAP2, colour = nationality)) +
+  geom_point(alpha = 0.25, size = 0.4) +
+  coord_equal() +
+  labs(x = "UMAP 1", y = "UMAP 2", colour = "Nationality") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "physiological_umap_nationality.png"), p, width = 8, height = 6, dpi = 300)
+p
+```
+
+## Environmental dimensionality reduction
+
+```{r}
+env_complete <- trigger_hourly |>
+  select(userId, hour_ts, all_of(env_vars)) |>
+  filter(if_all(all_of(env_vars), is.finite))
+```
+
+### PCA
+
+```{r}
+env_pca <- env_complete |> select(all_of(env_vars)) |> prcomp(center = TRUE, scale. = TRUE)
+
+env_variance <- tibble(component = factor(colnames(env_pca$rotation), levels = colnames(env_pca$rotation)),
+                       variance = env_pca$sdev^2 / sum(env_pca$sdev^2)) |>
+  mutate(cumulative = cumsum(variance))
+
+env_loadings <- env_pca$rotation |>
+  as_tibble(rownames = "variable") |>
+  pivot_longer(-variable, names_to = "component", values_to = "loading") |>
+  mutate(variable = factor(variable, levels = rev(env_vars)))
+
+env_scores <- bind_cols(env_complete, as_tibble(env_pca$x[, 1:2, drop = FALSE]))
+
+write_tsv(env_variance, file.path(results_dir, "environmental_pca_variance.tsv"))
+write_tsv(env_loadings, file.path(results_dir, "environmental_pca_loadings.tsv"))
+```
+
+#### Explained variance
+
+```{r}
+#| fig-width: 6
+#| fig-height: 3
+
+p <- ggplot(env_variance, aes(component, variance)) +
+  geom_col(fill = "#0072B2") +
+  geom_line(aes(y = cumulative, group = 1), colour = "#D55E00") +
+  geom_point(aes(y = cumulative), colour = "#D55E00", size = 2) +
+  scale_y_continuous(labels = scales::label_percent(), limits = c(0, 1)) +
+  labs(x = NULL, y = "Explained variance") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "environmental_pca_variance.png"), p, width = 6, height = 3, dpi = 300)
+p
+```
+
+#### Loadings
+
+```{r}
+#| fig-width: 8
+#| fig-height: 3
+
+p <- env_loadings |>
+  filter(component %in% c("PC1", "PC2", "PC3")) |>
+  ggplot(aes(loading, variable, fill = component)) +
+  geom_col(show.legend = FALSE) +
+  geom_vline(xintercept = 0, colour = "grey40") +
+  facet_wrap(~component, nrow = 1) +
+  scale_fill_brewer(palette = "Set1") +
+  labs(x = "Loading", y = NULL) +
+  theme_bw() +
+  theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "environmental_pca_loadings.png"), p, width = 8, height = 3, dpi = 300)
+p
+```
+
+#### Scores
+
+```{r}
+#| fig-width: 7
+#| fig-height: 6
+
+p <- ggplot(env_scores, aes(PC1, PC2)) +
+  geom_bin_2d(bins = 100) +
+  scale_fill_viridis_c(trans = "sqrt") +
+  coord_equal() +
+  labs(x = "PC1", y = "PC2", fill = "Observations") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "environmental_pca_scores.png"), p, width = 7, height = 6, dpi = 300)
+p
+```
+
+### UMAP
+
+The same sampling and UMAP settings are used as for physiological data.
+
+```{r}
+set.seed(42)
+env_umap_data <- env_complete |> slice_sample(n = min(50000, nrow(env_complete)))
+env_umap_input <- env_umap_data |> select(all_of(env_vars)) |> scale()
+
+env_umap <- uwot::umap(env_umap_input, n_neighbors = 30, min_dist = 0.2,
+                       metric = "euclidean", n_threads = 4, n_sgd_threads = 1)
+
+env_umap_scores <- env_umap_data |>
+  mutate(UMAP1 = env_umap[, 1], UMAP2 = env_umap[, 2]) |>
+  left_join(accounts, by = "userId", relationship = "many-to-one") |>
+  mutate(nationality = replace_na(nationality, "Unknown"))
+```
+
+#### Density
+
+```{r}
+#| fig-width: 7
+#| fig-height: 6
+
+p <- ggplot(env_umap_scores, aes(UMAP1, UMAP2)) +
+  geom_bin_2d(bins = 100) +
+  scale_fill_viridis_c(trans = "sqrt") +
+  coord_equal() +
+  labs(x = "UMAP 1", y = "UMAP 2", fill = "Observations") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "environmental_umap_density.png"), p, width = 7, height = 6, dpi = 300)
+p
+```
+
+#### Variable gradients
+
+```{r}
+#| fig-width: 15
 #| fig-height: 12
 
 plots <- map(env_vars, \(variable)
@@ -389,22 +439,29 @@ plots <- map(env_vars, \(variable)
     geom_point(size = 0.25, alpha = 0.5) +
     scale_colour_gradientn(colours = rev(RColorBrewer::brewer.pal(11, "Spectral"))) +
     coord_equal() +
-    labs(title = variable, x = "UMAP 1", y = "UMAP 2", colour = "Value") +
+    labs(title = variable, x = "UMAP 1", y = "UMAP 2", colour = if (variable == "light") "log1p(light)" else "Value") +
     theme_bw() +
     theme(panel.grid.minor = element_blank()))
 
-patchwork::wrap_plots(plots, ncol = 3)
+p <- patchwork::wrap_plots(plots, ncol = 3)
+ggsave(file.path(results_dir, "environmental_umap_variables.png"), p, width = 15, height = 12, dpi = 300)
+p
 ```
+
+#### Nationality
 
 ```{r}
 #| fig-width: 8
 #| fig-height: 6
 
-left_join(env_umap_scores, accounts, by = "userId") %>% 
-  ggplot(aes(UMAP1, UMAP2, color = nationality)) +
-  geom_point(size = .1) +
+p <- ggplot(env_umap_scores, aes(UMAP1, UMAP2, colour = nationality)) +
+  geom_point(alpha = 0.25, size = 0.4) +
   coord_equal() +
-  labs(x = "UMAP 1", y = "UMAP 2") +
+  labs(x = "UMAP 1", y = "UMAP 2", colour = "Nationality") +
   theme_bw() +
   theme(panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "environmental_umap_nationality.png"), p, width = 8, height = 6, dpi = 300)
+p
 ```
+

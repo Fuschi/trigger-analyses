@@ -10,9 +10,16 @@ format:
 library(tidyverse)
 
 triggerR <- new.env()
-walk(c("R/read_data.R", "R/remove_future_observations.R", "R/read_participant_metadata.R"), ~source(.x, local = triggerR))
+walk(list.files("R", pattern = "\\.R$", full.names = TRUE), ~ source(.x, local = triggerR))
 
-if(!exists("trigger_tidy_long")) trigger_tidy_long <- triggerR$drop_future(triggerR$read_5min(format = "long"))
+results_dir <- "results/dataset_overview"
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+
+if(!exists("trigger_tidy")) trigger_tidy <- triggerR$drop_future(triggerR$read_tidy(format = "long"))
+
+trigger_tidy <- trigger_tidy |>
+  mutate(date = as.Date(minute_ts, tz = "UTC")) |>
+  filter(date > as.Date("2025-03-01"), date < as.Date(Sys.time(), tz = "UTC"))
 
 accounts <- triggerR$read_participant_metadata()
 ```
@@ -20,95 +27,148 @@ accounts <- triggerR$read_participant_metadata()
 ## Total volume
 
 ```{r}
-trigger_tidy_long |>
-  summarise(
-    measurements_n = sum(n(), na.rm = TRUE),
-    participants_n = n_distinct(userId),
-    memory_size = format(object.size(trigger_tidy_long), units = "auto"))
+trigger_tidy |>
+  summarise(measurements_n = n(),
+            participants_n = n_distinct(userId),
+            variables_n = n_distinct(variable),
+            sources_n = n_distinct(source),
+            memory_size = format(object.size(trigger_tidy), units = "auto"))
 ```
 
 ## Data sources
 
-Counts refer to valid minute-level measurements represented in five-minute aggregates.
+Counts refer to valid minute-level measurements in the tidy dataset.
 
 ```{r}
-source_summary <- trigger_tidy_long |>
+source_summary <- trigger_tidy |>
   group_by(source) |>
-  summarise(
-    measurements_n = n(),
-    participants_n = n_distinct(userId),
-    variables_n = n_distinct(variable),
-    .groups = "drop")
+  summarise(measurements_n = n(),
+            participants_n = n_distinct(userId),
+            variables_n = n_distinct(variable),
+            .groups = "drop")
 
 source_summary
 ```
 
 ```{r}
-ggplot(source_summary, aes(reorder(source, measurements_n), measurements_n, fill = source)) +
+#| fig-width: 7
+#| fig-height: 4
+
+p <- ggplot(source_summary, aes(reorder(source, measurements_n), measurements_n, fill = source)) +
   geom_col(show.legend = FALSE) +
   coord_flip() +
   scale_fill_brewer(palette = "Set1") +
   scale_y_continuous(labels = scales::label_number(scale_cut = scales::cut_short_scale())) +
-  labs(x = NULL, y = "# Measurements") +
+  labs(x = NULL, y = "Number of measurements") +
   theme_bw() +
   theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "data_sources.png"), p, width = 7, height = 4, dpi = 300)
+p
 ```
+
 
 ## Measurements
 
 ```{r}
-measurement_summary <- trigger_tidy_long |>
-  group_by(source, variable) |>
-  summarise(measurements_n = n(), .groups = "drop") |>
+measurement_summary <- trigger_tidy |>
+  count(source, variable, name = "measurements_n") |>
   arrange(source, desc(measurements_n)) |>
-  mutate(variable = factor(variable, levels = rev(variable)))
+  mutate(variable = factor(variable, levels = rev(unique(variable))))
 ```
 
 ```{r}
-ggplot(measurement_summary, aes(variable, measurements_n, fill = source)) +
+#| fig-width: 9
+#| fig-height: 7
+
+p <- ggplot(measurement_summary, aes(variable, measurements_n, fill = source)) +
   geom_col() +
-  geom_text(
-    aes(label = scales::label_number(
-      accuracy = 0.1, scale_cut = scales::cut_short_scale()
-    )(measurements_n)),
-    hjust = 0, nudge_y = max(measurement_summary$measurements_n) * 0.01, size = 3
-  ) +
+  geom_text(aes(label = scales::label_number(accuracy = 0.1, scale_cut = scales::cut_short_scale())(measurements_n)),
+            hjust = 0, nudge_y = max(measurement_summary$measurements_n) * 0.01, size = 3) +
   coord_flip() +
   scale_fill_brewer(palette = "Set1") +
-  scale_y_continuous(
-    labels = scales::label_number(scale_cut = scales::cut_short_scale()),
-    expand = expansion(mult = c(0, 0.2))
-  ) +
-  labs(x = NULL, y = "# Measurements", fill = "Source") +
+  scale_y_continuous(labels = scales::label_number(scale_cut = scales::cut_short_scale()),
+                     expand = expansion(mult = c(0, 0.2))) +
+  labs(x = NULL, y = "Number of measurements", fill = "Source") +
   theme_bw() +
   theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "measurements.png"), p, width = 9, height = 7, dpi = 300)
+p
 ```
 
 ## Sampling frequency
 
 ```{r}
-sampling_5min <- trigger_tidy_long |>
+sampling_intervals <- trigger_tidy |>
   filter(source %in% c("myair", "smartwatchlow", "smartwatchhigh")) |>
-  slice_sample(prop = 100000) |>
-  count(source, variable, userId, bucket_5min, name = "measurements_n")
+  select(source, variable, userId, minute_ts, date) |>
+  arrange(source, variable, userId, minute_ts) |>
+  group_by(source, variable, userId) |>
+  mutate(interval_min = as.numeric(difftime(minute_ts, lag(minute_ts), units = "mins"))) |>
+  ungroup() |>
+  filter(!is.na(interval_min), interval_min > 0)
+
+sampling_frequency_daily <- sampling_intervals |>
+  mutate(interval = case_when(interval_min == 1 ~ "1 min",
+                              interval_min == 5 ~ "5 min",
+                              TRUE ~ "Other intervals")) |>
+  count(source, variable, date, interval, name = "intervals_n") |>
+  group_by(source, variable, date) |>
+  complete(interval = c("1 min", "5 min", "Other intervals"), fill = list(intervals_n = 0L)) |>
+  mutate(percent = 100 * intervals_n / sum(intervals_n)) |>
+  ungroup()
 ```
 
 ```{r}
-ggplot(sampling_5min, aes(measurements_n)) +
-  geom_bar(fill = "steelblue") +
-  facet_wrap(~variable, scales = "free") +
-  scale_y_continuous(labels = scales::label_number(scale_cut = scales::cut_short_scale())) +
-  labs(x = "# Measurements per 5-minute interval", y = "# Intervals") +
+#| fig-width: 12
+#| fig-height: 9
+
+p <- ggplot(sampling_frequency_daily, aes(date, percent, color = interval)) +
+  geom_line() +
+  facet_wrap(vars(source, variable)) +
+  scale_y_continuous(limits = c(0, 100)) +
+  labs(x = NULL, y = "Percentage of intervals between measurements", color = "Interval") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, vjust = .5,
+                                 margin = margin(b = 4)))
+
+ggsave(file.path(results_dir, "sampling_frequency_daily.png"), p, width = 12, height = 9, dpi = 300)
+p
+```
+
+```{r}
+sampling_frequency_distribution <- sampling_intervals |>
+  filter(interval_min %in% 1:5) |>
+  count(source, variable, interval_min, name = "intervals_n") |>
+  left_join(sampling_intervals |> count(source, variable, name = "total_intervals"),
+            by = c("source", "variable")) |>
+  mutate(percent = 100 * intervals_n / total_intervals)
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 9
+
+p <- ggplot(sampling_frequency_distribution, aes(factor(interval_min), percent)) +
+  geom_col(fill = "steelblue") +
+  facet_wrap(vars(source, variable)) +
+  scale_x_discrete(limits = as.character(1:5), drop = FALSE) +
+  scale_y_continuous(limits = c(0, 100)) +
+  labs(x = "Interval between measurements (minutes)", y = "Percentage of all intervals") +
   theme_bw()
+
+ggsave(file.path(results_dir, "sampling_frequency_distribution.png"), p, width = 12, height = 9, dpi = 300)
+p
 ```
 
 
 ## Daily participants
 
 ```{r}
-daily_participants <- trigger_5min |>
-  distinct(userId, date = as.Date(bucket_5min, tz = "UTC")) |>
-  left_join(accounts, by = "userId", relationship = "many-to-one") |>
+daily_participants <- trigger_tidy |>
+  distinct(userId, date) |>
+  left_join(select(accounts, userId, nationality), by = "userId", relationship = "many-to-one") |>
   mutate(nationality = replace_na(na_if(str_trim(nationality), ""), "Unknown")) |>
   count(date, nationality, name = "participants_n") |>
   complete(date = seq.Date(min(date), max(date), by = "day"), nationality,
@@ -119,23 +179,24 @@ daily_participants <- trigger_5min |>
 #| fig-width: 9
 #| fig-height: 5
 
-ggplot(daily_participants, aes(date, participants_n, fill = nationality)) +
+p <- ggplot(daily_participants, aes(date, participants_n, fill = nationality)) +
   geom_area(position = "stack", colour = "white", linewidth = 0.2) +
   scale_fill_brewer(palette = "Set2") +
   scale_x_date(date_breaks = "1 month", date_labels = "%b %Y") +
   labs(x = NULL, y = "Participants with observations", fill = "Nationality") +
   theme_bw() +
   theme(legend.position = "top", axis.text.x = element_text(angle = 45, hjust = 1),
-        panel.grid.minor = element_blank()) +
-  coord_cartesian(xlim = c(as.Date("2025-04-01"), NA))
+        panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "daily_participants.png"), p, width = 9, height = 5, dpi = 300)
+p
 ```
 
 ## Cumulative measurements
 
 ```{r}
-daily_measurements <- trigger_5min |>
-  group_by(source, date = as.Date(bucket_5min, tz = "UTC")) |>
-  summarise(measurements_n = sum(n, na.rm = TRUE), .groups = "drop")
+daily_measurements <- trigger_tidy |>
+  count(source, date, name = "measurements_n")
 
 cumulative_measurements <- bind_rows(
   daily_measurements,
@@ -145,7 +206,7 @@ cumulative_measurements <- bind_rows(
     mutate(source = "total")
 ) |>
   complete(date = seq.Date(min(date), max(date), by = "day"), source,
-           fill = list(measurements_n = 0)) |>
+           fill = list(measurements_n = 0L)) |>
   arrange(source, date) |>
   group_by(source) |>
   mutate(cumulative_n = cumsum(measurements_n)) |>
@@ -156,90 +217,70 @@ cumulative_measurements <- bind_rows(
 #| fig-width: 9
 #| fig-height: 5
 
-ggplot(cumulative_measurements, aes(date, cumulative_n, colour = source)) +
+p <- ggplot(cumulative_measurements, aes(date, cumulative_n, colour = source)) +
   geom_line(linewidth = 0.8) +
-  scale_colour_manual(values = c(
-    gps = "#E41A1C", myair = "#A6A000", smartwatchhigh = "#00A878",
-    smartwatchlow = "#00A6D6", total = "#D650E0"
-  )) +
+  scale_colour_manual(values = c(gps = "#E41A1C", myair = "#A6A000", smartwatchhigh = "#00A878",
+                                 smartwatchlow = "#00A6D6", total = "#D650E0")) +
   scale_y_continuous(labels = scales::label_number(scale_cut = scales::cut_short_scale())) +
   scale_x_date(date_breaks = "3 months", date_labels = "%b %Y") +
   labs(x = NULL, y = "Cumulative measurements", colour = "Source") +
   theme_bw() +
-  theme(legend.position = "bottom", panel.grid.minor = element_blank()) +
-  coord_cartesian(xlim = c(as.Date("2025-04-01"), NA))
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "cumulative_measurements.png"), p, width = 9, height = 5, dpi = 300)
+p
 ```
 
 ## Sampling continuity
 
 ```{r}
-participant_info <- trigger_5min |>
+participant_info <- trigger_tidy |>
   distinct(userId) |>
-  left_join(accounts, by = "userId", relationship = "many-to-one") |>
+  left_join(select(accounts, userId, nationality), by = "userId", relationship = "many-to-one") |>
   mutate(nationality = replace_na(na_if(str_trim(nationality), ""), "Unknown")) |>
   arrange(nationality, as.numeric(userId))
 
-daily_presence <- trigger_5min |>
-  distinct(source, userId, date = as.Date(bucket_5min, tz = "UTC")) |>
-  mutate(observed = TRUE) |>
+daily_presence <- trigger_tidy |>
+  distinct(source, userId, date) |>
   left_join(participant_info, by = "userId", relationship = "many-to-one") |>
   mutate(userId = factor(userId, levels = rev(participant_info$userId)))
 ```
 
 ```{r}
-#| fig-width: 9
+#| fig-width: 14
 #| fig-height: 9
 
-ggplot(daily_presence, aes(date, userId, fill = nationality)) +
-  geom_tile(width = 1, height = 0.9) +
-  scale_fill_brewer(palette = "Set2") +
-  scale_x_date(date_breaks = "1 month", date_labels = "%b %Y") +
-  coord_cartesian(xlim = c(as.Date("2025-04-01"), NA)) +
-  labs(x = NULL, y = "Participant", fill = "Nationality") +
-  theme_bw() +
-  theme(
-    legend.position = "top",
-    axis.text.y = element_text(size = 4),
-    axis.ticks.y = element_blank(),
-    axis.text.x = element_text(size = 7, angle = 45, hjust = 1),
-    panel.grid = element_blank())
-```
-
-
-```{r}
-#| fig-width: 12
-#| fig-height: 8
-
-ggplot(daily_presence, aes(date, userId, fill = nationality)) +
+p <- ggplot(daily_presence, aes(date, userId, fill = nationality)) +
   geom_tile(width = 1, height = 0.9) +
   facet_grid(. ~ source) +
   scale_y_discrete(drop = FALSE) +
   scale_fill_brewer(palette = "Set2") +
   scale_x_date(date_breaks = "3 months", date_labels = "%b %Y") +
-  coord_cartesian(xlim = c(as.Date("2025-04-01"), NA)) +
   labs(x = NULL, y = "Participant", fill = "Nationality") +
   theme_bw() +
-  theme(
-    legend.position = "top",
-    axis.text.y = element_text(size = 3.5),
-    axis.ticks.y = element_blank(),
-    axis.text.x = element_text(size = 7, angle = 45, hjust = 1),
-    strip.text = element_text(size = 8),
-    panel.grid = element_blank()
-  )
+  theme(legend.position = "top",
+        axis.text.y = element_text(size = 4),
+        axis.ticks.y = element_blank(),
+        axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+        panel.grid = element_blank())
+
+ggsave(file.path(results_dir, "sampling_continuity.png"), p, width = 14, height = 9, dpi = 300)
+p
 ```
 
 ## Observed days per participant
 
 ```{r}
-participant_days <- trigger_5min |>
-  distinct(userId, date = as.Date(bucket_5min, tz = "UTC")) |>
-  count(userId, name = "days_n") |>
-  left_join(participant_info, by = "userId", relationship = "many-to-one")
+participant_days <- daily_presence |>
+  distinct(userId, date, nationality) |>
+  count(userId, nationality, name = "days_n")
 ```
 
 ```{r}
-ggplot(participant_days, aes(nationality, days_n, fill = nationality)) +
+#| fig-width: 7
+#| fig-height: 5
+
+p <- ggplot(participant_days, aes(nationality, days_n, fill = nationality)) +
   geom_boxplot(width = 0.5, outlier.shape = NA, alpha = 0.7) +
   geom_point(position = position_jitter(width = 0.15, height = 0, seed = 42),
              size = 1.5, alpha = 0.6) +
@@ -247,29 +288,30 @@ ggplot(participant_days, aes(nationality, days_n, fill = nationality)) +
   scale_fill_brewer(palette = "Set2") +
   theme_bw() +
   theme(legend.position = "none", panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "observed_days_per_participant.png"), p, width = 7, height = 5, dpi = 300)
+p
 ```
 
 ## Participant contribution to total volume
 
 ```{r}
-participant_contribution <- trigger_5min |>
-  group_by(userId) |>
-  summarise(measurements_n = sum(n, na.rm = TRUE), .groups = "drop") |>
-  arrange(desc(measurements_n)) |>
-  mutate(
-    participant_share = row_number() / n(),
-    measurement_share = cumsum(measurements_n) / sum(measurements_n)
-  )
+participant_contribution <- trigger_tidy |>
+  count(userId, name = "measurements_n", sort = TRUE) |>
+  mutate(participant_share = row_number() / n(),
+         measurement_share = cumsum(measurements_n) / sum(measurements_n))
 
 contribution_curve <- bind_rows(
   tibble(participant_share = 0, measurement_share = 0),
-  select(participant_contribution, participant_share, measurement_share)
-)
+  select(participant_contribution, participant_share, measurement_share))
 ```
 
 ```{r}
-#| fig-cap: "Cumulative contribution to total measurement volume, with participants ranked from highest to lowest contribution. Approximately 25% of participants account for 72% of measurements, and 50% account for 94%. The dashed line represents equal contributions. The concentration reflects differences in observation duration, sampling density and available measurements across participants."
-ggplot(contribution_curve, aes(participant_share, measurement_share)) +
+#| fig-width: 6
+#| fig-height: 5
+#| fig-cap: "Cumulative contribution to total measurement volume, with participants ranked from highest to lowest contribution. The dashed line represents equal contributions."
+
+p <- ggplot(contribution_curve, aes(participant_share, measurement_share)) +
   geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey60") +
   geom_line(colour = "#0072B2", linewidth = 0.9) +
   scale_x_continuous(labels = scales::label_percent(), limits = c(0, 1)) +
@@ -277,6 +319,9 @@ ggplot(contribution_curve, aes(participant_share, measurement_share)) +
   labs(x = "Participants ranked by contribution (%)", y = "Cumulative measurements (%)") +
   theme_bw() +
   theme(panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "participant_contribution.png"), p, width = 6, height = 5, dpi = 300)
+p
 ```
 
 
