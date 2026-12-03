@@ -6,36 +6,79 @@ format:
     code-fold: true
 ---
 
-```{r, message=FALSE}
+```{r}
+#| message: false
 library(tidyverse)
 
 triggerR <- new.env()
-walk(c("R/read_data.R", "R/remove_future_observations.R"),
-     ~ source(.x, local = triggerR))
+walk(list.files("R", pattern = "\\.R$", full.names = TRUE), ~ source(.x, local = triggerR))
 
-if (!exists("trigger_5min_mean"))
-  trigger_5min_mean <- triggerR$drop_future(
-    triggerR$read_5min(format = "long", only_mean = TRUE))
+results_dir <- "results/measurement_distributions"
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+
+start_date <- as.Date("2025-03-01")
+end_date <- as.Date(Sys.time(), tz = "UTC")
+
+sources <- c("gps", "myair", "smartwatchhigh", "smartwatchlow")
+source_colours <- setNames(RColorBrewer::brewer.pal(4, "Set1"), sources)
+
+filter_period <- function(data, time_col) {
+  data |>
+    triggerR$drop_future() |>
+    filter(as.Date(.data[[time_col]], tz = "UTC") > start_date,
+           as.Date(.data[[time_col]], tz = "UTC") < end_date)
+}
+```
+
+Distributions are based on participant-level five-minute, hourly and daily aggregates. Means and within-interval ranges are shown on their original measurement scales. Hourly and daily coverage filters select valid aggregates without recalculating their statistics.
+
+```{r}
+plot_distribution <- function(data, stat, x_label, y_label) {
+  ggplot(data, aes(.data[[stat]], fill = source)) +
+    geom_histogram(bins = 60, colour = "white", linewidth = 0.15, na.rm = TRUE) +
+    facet_wrap(vars(variable), scales = "free", ncol = 4) +
+    scale_fill_manual(values = source_colours) +
+    scale_y_continuous(labels = scales::label_number(scale_cut = scales::cut_short_scale())) +
+    labs(x = x_label, y = y_label, fill = "Source") +
+    theme_bw() +
+    theme(legend.position = "top", panel.grid.minor = element_blank(),
+          strip.text = element_text(size = 11))
+}
+
+plot_participants <- function(data, stat, y_label) {
+  ggplot(data, aes(userId, .data[[stat]], fill = source)) +
+    geom_boxplot(outlier.shape = NA, linewidth = 0.2, na.rm = TRUE) +
+    facet_wrap(vars(variable), scales = "free_y", ncol = 1) +
+    scale_x_discrete(limits = function(x) str_sort(x, numeric = TRUE)) +
+    scale_fill_manual(values = source_colours) +
+    labs(x = "Participant", y = y_label, fill = "Source") +
+    theme_bw() +
+    theme(legend.position = "top", axis.text.x = element_text(angle = 90, hjust = 1, size = 4),
+          panel.grid.major.x = element_blank(), panel.grid.minor = element_blank(),
+          strip.text = element_text(size = 10))
+}
 ```
 
 ## Five-minute distributions
 
-### Overall means 
+```{r}
+if(!exists("trigger_5min_mean_dist")) trigger_5min_mean_dist <- triggerR$read_5min(
+  tables = sources, format = "long", only_mean = TRUE)
+
+trigger_5min_mean <- trigger_5min_mean_dist |>
+  filter_period("bucket_5min") |>
+  select(userId, source, variable, value)
+```
+
+### Overall means
 
 ```{r}
 #| fig-width: 16
 #| fig-height: 18
 
-ggplot(trigger_5min_mean, aes(value, fill = source)) +
-  geom_histogram(bins = 60, colour = "white", linewidth = 0.15) +
-  facet_wrap(~ variable, scales = "free", ncol = 4) +
-  scale_fill_brewer(palette = "Set1") +
-  labs(x = "Five-minute mean", y = "Observed buckets", fill = "Source") +
-  theme_bw() +
-  theme(
-    legend.position = "top",
-    panel.grid.minor = element_blank(),
-    strip.text = element_text(size = 11))
+p <- plot_distribution(trigger_5min_mean, "value", "Five-minute mean", "Observed buckets")
+ggsave(file.path(results_dir, "five_minute_mean_distribution.png"), p, width = 16, height = 18, dpi = 300)
+p
 ```
 
 ### Means by participant
@@ -44,29 +87,22 @@ ggplot(trigger_5min_mean, aes(value, fill = source)) +
 #| fig-width: 18
 #| fig-height: 40
 
-ggplot(trigger_5min_mean,
-       aes(factor(userId), value, fill = source)) +
-  geom_boxplot(outlier.shape = NA, linewidth = 0.2) +
-  facet_wrap(~ variable, scales = "free_y", ncol = 1) +
-  scale_fill_brewer(palette = "Set1") +
-  labs(x = "Participant", y = "Five-minute mean", fill = "Source") +
-  theme_bw() +
-  theme(
-    legend.position = "top",
-    axis.text.x = element_text(angle = 90, hjust = 1, size = 4),
-    panel.grid.major.x = element_blank(),
-    panel.grid.minor = element_blank(),
-    strip.text = element_text(size = 10)
-  )
+p <- plot_participants(trigger_5min_mean, "value", "Five-minute mean")
+ggsave(file.path(results_dir, "five_minute_mean_by_participant.png"), p, width = 18, height = 40, dpi = 300)
+p
 ```
-
 
 ## Hourly distributions
 
+Hourly aggregates require at least four valid five-minute buckets per variable. The range is the stored maximum minus the stored minimum within each hour.
+
 ```{r}
-if (!exists("trigger_hour_stats"))
-  trigger_hour_stats <- triggerR$drop_future(
-    triggerR$read_hourly(format = "long", only_mean = FALSE, min_5min = 4))
+if(!exists("trigger_hour_stats_dist")) trigger_hour_stats_dist <- triggerR$read_hourly(
+  tables = sources, format = "long", only_mean = FALSE, min_5min = 4)
+
+trigger_hour_stats <- trigger_hour_stats_dist |>
+  filter_period("hour_ts") |>
+  transmute(userId, source, variable, mean, delta = max - min)
 ```
 
 ### Overall means and ranges
@@ -75,59 +111,51 @@ if (!exists("trigger_hour_stats"))
 #| fig-width: 16
 #| fig-height: 18
 
-walk(c("mean", "delta"), \(stat) {
-  p <- trigger_hour_stats |>
-    mutate(delta = max - min) |>
-    ggplot(aes(.data[[stat]], fill = source)) +
-    geom_histogram(bins = 60, colour = "white", linewidth = 0.15) +
-    facet_wrap(~ variable, scales = "free", ncol = 4) +
-    scale_fill_brewer(palette = "Set1") +
-    labs(x = paste("Hourly", stat), y = "Observed hours", fill = "Source") +
-    theme_bw() +
-    theme(
-      legend.position = "top",
-      panel.grid.minor = element_blank(),
-      strip.text = element_text(size = 11)
-    )
-
-  print(p)
-})
+p <- plot_distribution(trigger_hour_stats, "mean", "Hourly mean", "Observed hours")
+ggsave(file.path(results_dir, "hourly_mean_distribution.png"), p, width = 16, height = 18, dpi = 300)
+p
 ```
 
-### Overall means and ranges by partecipants
+```{r}
+#| fig-width: 16
+#| fig-height: 18
+
+p <- plot_distribution(trigger_hour_stats, "delta", "Hourly range (max - min)", "Observed hours")
+ggsave(file.path(results_dir, "hourly_range_distribution.png"), p, width = 16, height = 18, dpi = 300)
+p
+```
+
+### Means and ranges by participant
 
 ```{r}
 #| fig-width: 18
 #| fig-height: 40
 
-walk(c("mean", "delta"), \(stat) {
-  p <- trigger_hour_stats |>
-    mutate(delta = max - min) |>
-    ggplot(aes(factor(userId), .data[[stat]], fill = source)) +
-    geom_boxplot(outlier.shape = NA, linewidth = 0.2) +
-    facet_wrap(~ variable, scales = "free_y", ncol = 1) +
-    scale_fill_brewer(palette = "Set1") +
-    labs(x = "Participant", y = paste("Hourly", stat), fill = "Source") +
-    theme_bw() +
-    theme(
-      legend.position = "top",
-      axis.text.x = element_text(angle = 90, hjust = 1, size = 4),
-      panel.grid.major.x = element_blank(),
-      panel.grid.minor = element_blank(),
-      strip.text = element_text(size = 10)
-    )
+p <- plot_participants(trigger_hour_stats, "mean", "Hourly mean")
+ggsave(file.path(results_dir, "hourly_mean_by_participant.png"), p, width = 18, height = 40, dpi = 300)
+p
+```
 
-  print(p)
-})
+```{r}
+#| fig-width: 18
+#| fig-height: 40
+
+p <- plot_participants(trigger_hour_stats, "delta", "Hourly range (max - min)")
+ggsave(file.path(results_dir, "hourly_range_by_participant.png"), p, width = 18, height = 40, dpi = 300)
+p
 ```
 
 ## Daily distributions
 
+Daily aggregates require at least 16 qualifying hours per variable, each with at least three valid five-minute buckets. The range is the stored maximum minus the stored minimum within each day.
+
 ```{r}
-if (!exists("trigger_day_stats"))
-  trigger_day_stats <- triggerR$drop_future(
-    triggerR$read_daily(format = "long", only_mean = FALSE,
-                        min_5min = 3, min_hours = 16))
+if(!exists("trigger_day_stats_dist")) trigger_day_stats_dist <- triggerR$read_daily(
+  tables = sources, format = "long", only_mean = FALSE, min_5min = 3, min_hours = 16)
+
+trigger_day_stats <- trigger_day_stats_dist |>
+  filter_period("date") |>
+  transmute(userId, source, variable, mean, delta = max - min)
 ```
 
 ### Overall means and ranges
@@ -136,68 +164,36 @@ if (!exists("trigger_day_stats"))
 #| fig-width: 16
 #| fig-height: 18
 
-walk(c("mean", "delta"), \(stat) {
-  p <- trigger_day_stats |>
-    mutate(delta = max - min) |>
-    ggplot(aes(.data[[stat]], fill = source)) +
-    geom_histogram(bins = 60, colour = "white", linewidth = 0.15) +
-    facet_wrap(~ variable, scales = "free", ncol = 4) +
-    scale_fill_brewer(palette = "Set1") +
-    labs(x = paste("Daily", stat), y = "Observed days", fill = "Source") +
-    theme_bw() +
-    theme(
-      legend.position = "top",
-      panel.grid.minor = element_blank(),
-      strip.text = element_text(size = 11)
-    )
-
-  print(p)
-})
+p <- plot_distribution(trigger_day_stats, "mean", "Daily mean", "Observed days")
+ggsave(file.path(results_dir, "daily_mean_distribution.png"), p, width = 16, height = 18, dpi = 300)
+p
 ```
 
-### Overall means and ranges by partecipants
+```{r}
+#| fig-width: 16
+#| fig-height: 18
+
+p <- plot_distribution(trigger_day_stats, "delta", "Daily range (max - min)", "Observed days")
+ggsave(file.path(results_dir, "daily_range_distribution.png"), p, width = 16, height = 18, dpi = 300)
+p
+```
+
+### Means and ranges by participant
 
 ```{r}
 #| fig-width: 18
 #| fig-height: 40
 
-walk(c("mean", "delta"), \(stat) {
-  p <- trigger_day_stats |>
-    mutate(delta = max - min) |>
-    ggplot(aes(factor(userId), .data[[stat]], fill = source)) +
-    geom_boxplot(outlier.shape = NA, linewidth = 0.2) +
-    facet_wrap(~ variable, scales = "free_y", ncol = 1) +
-    scale_fill_brewer(palette = "Set1") +
-    labs(x = "Participant", y = paste("Daily", stat), fill = "Source") +
-    theme_bw() +
-    theme(
-      legend.position = "top",
-      axis.text.x = element_text(angle = 90, hjust = 1, size = 4),
-      panel.grid.major.x = element_blank(),
-      panel.grid.minor = element_blank(),
-      strip.text = element_text(size = 10)
-    )
-
-  print(p)
-})
+p <- plot_participants(trigger_day_stats, "mean", "Daily mean")
+ggsave(file.path(results_dir, "daily_mean_by_participant.png"), p, width = 18, height = 40, dpi = 300)
+p
 ```
 
+```{r}
+#| fig-width: 18
+#| fig-height: 40
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+p <- plot_participants(trigger_day_stats, "delta", "Daily range (max - min)")
+ggsave(file.path(results_dir, "daily_range_by_participant.png"), p, width = 18, height = 40, dpi = 300)
+p
+```

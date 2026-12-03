@@ -1,0 +1,41 @@
+city	stress	hours_n	percentage
+Augsburg	Extreme cold	0	0
+Augsburg	Very strong cold	0	0
+Augsburg	Strong cold	257	1.732740021574973
+Augsburg	Moderate cold	3247	21.89185544768069
+Augsburg	Slight cold	3363	22.673948220064727
+Augsburg	No thermal stress	6496	43.79719525350593
+Augsburg	Moderate heat	1062	7.160194174757281
+Augsburg	Strong heat	370	2.494606256742179
+Augsburg	Very strong heat	37	0.2494606256742179
+Augsburg	Extreme heat	0	0
+Bologna	Extreme cold	0	0
+Bologna	Very strong cold	0	0
+Bologna	Strong cold	7	0.047195253505933114
+Bologna	Moderate cold	867	5.8454692556634305
+Bologna	Slight cold	3093	20.85355987055016
+Bologna	No thermal stress	7229	48.73921251348436
+Bologna	Moderate heat	1853	12.493257820927724
+Bologna	Strong heat	1293	8.717637540453074
+Bologna	Very strong heat	490	3.3036677454153183
+Bologna	Extreme heat	0	0
+Geneva	Extreme cold	0	0
+Geneva	Very strong cold	0	0
+Geneva	Strong cold	108	0.7281553398058253
+Geneva	Moderate cold	2217	14.947411003236246
+Geneva	Slight cold	3660	24.676375404530745
+Geneva	No thermal stress	7001	47.20199568500539
+Geneva	Moderate heat	1338	9.021035598705502
+Geneva	Strong heat	504	3.3980582524271843
+Geneva	Very strong heat	4	0.02696871628910464
+Geneva	Extreme heat	0	0
+Heraklion	Extreme cold	0	0
+Heraklion	Very strong cold	0	0
+Heraklion	Strong cold	0	0
+Heraklion	Moderate cold	200	1.348435814455232
+Heraklion	Slight cold	2758	18.59492988133765
+Heraklion	No thermal stress	8998	60.66612729234088
+Heraklion	Moderate heat	2129	14.354099244875943
+Heraklion	Strong heat	704	4.746494066882416
+Heraklion	Very strong heat	43	0.28991370010787487
+Heraklion	Extreme heat	0	0

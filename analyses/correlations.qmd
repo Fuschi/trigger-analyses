@@ -7,58 +7,62 @@ format:
 ---
 
 ```{r}
-#| include: false
-
-knitr::opts_knit$set(
-  root.dir = "/home/PERSONALE/alessandro.fuschi2/TRIGGER/trigger-analyses")
-```
-
-```{r}
 #| message: false
-
 library(tidyverse)
 
 triggerR <- new.env()
-walk(c("R/read_data.R", "R/remove_future_observations.R"),
-     ~ source(.x, local = triggerR))
+walk(list.files("R", pattern = "\\.R$", full.names = TRUE), ~ source(.x, local = triggerR))
 
-if (!exists("trigger_5min_wide"))
-  trigger_5min_wide <- triggerR$drop_future(
-    triggerR$read_5min(format = "wide", only_mean = TRUE))
+results_dir <- "results/measurement_correlations"
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
 
-# Variable order shared by all matrices.
-variables <- c(
-  "pm1", "pm25", "pm10",
-  "pc03", "pc05", "pc1", "pc25", "pc5", "pc10",
-  "temperature", "humidity", "pressure", "sound", "light", "uvb",
-  "step", "cal",
-  "heartrate", "breathrate", "oxygens",
-  "bodytemp", "skintemp", "bphigh", "bplow"
-)
+sources <- c("myair", "smartwatchlow", "smartwatchhigh")
+particle_variables <- c("pm1", "pm25", "pm10", "pc03", "pc05", "pc1", "pc25", "pc5", "pc10")
+variables <- c(particle_variables, "temperature", "humidity", "pressure", "sound", "light", "uvb",
+               "step", "cal", "heartrate", "breathrate", "oxygens", "bodytemp", "skintemp", "bphigh", "bplow")
+log_variables <- c(particle_variables, "light", "step", "cal")
+
+start_date <- as.Date("2025-03-01")
+end_date <- as.Date(Sys.time(), tz = "UTC")
+
+if(!exists("trigger_5min_wide_cor")) trigger_5min_wide_cor <- triggerR$read_5min(
+  tables = sources, format = "wide", only_mean = TRUE)
+
+trigger_5min <- trigger_5min_wide_cor |>
+  triggerR$drop_future() |>
+  filter(as.Date(bucket_5min, tz = "UTC") > start_date, as.Date(bucket_5min, tz = "UTC") < end_date) |>
+  select(userId, bucket_5min, all_of(variables))
+
+# Use the same valid observations for original and log-transformed correlations.
+negative_counts <- trigger_5min |>
+  summarise(across(all_of(log_variables), ~ sum(is.finite(.x) & .x < 0))) |>
+  pivot_longer(everything(), names_to = "variable", values_to = "negative_n")
+
+trigger_5min <- trigger_5min |>
+  mutate(across(all_of(variables), ~ replace(.x, !is.finite(.x), NA_real_)),
+         across(all_of(log_variables), ~ replace(.x, .x < 0 & !is.na(.x), NA_real_)))
+
+negative_counts |> filter(negative_n > 0)
 ```
+
+Five-minute means are pooled across participants. Non-finite values and negative values of variables selected for log1p transformation are treated as missing. Correlations use pairwise complete observations and do not account for participant-specific effects or temporal dependence.
 
 ## Co-occurrence
 
 Number of participant–five-minute buckets with both measurements available. Diagonal cells show availability for each measurement.
 
 ```{r}
-observed <- trigger_5min_wide |>
-  select(all_of(variables)) |>
-  as.matrix() |>
-  is.finite()
+matrix_long <- function(x, value_name) {
+  x |>
+    as_tibble(rownames = "variable_1") |>
+    pivot_longer(-variable_1, names_to = "variable_2", values_to = value_name) |>
+    mutate(variable_1 = factor(variable_1, levels = rev(variables)),
+           variable_2 = factor(variable_2, levels = variables))
+}
 
+observed <- trigger_5min |> select(all_of(variables)) |> as.matrix() |> is.finite()
 cooccurrence_matrix <- crossprod(observed * 1)
-
-cooccurrence <- cooccurrence_matrix |>
-  as_tibble(rownames = "variable_1") |>
-  pivot_longer(
-    -variable_1,
-    names_to = "variable_2",
-    values_to = "buckets_n") |>
-  mutate(
-    variable_1 = factor(variable_1, levels = rev(variables)),
-    variable_2 = factor(variable_2, levels = variables))
-
+cooccurrence <- matrix_long(cooccurrence_matrix, "buckets_n")
 rm(observed)
 ```
 
@@ -66,361 +70,282 @@ rm(observed)
 #| fig-width: 12
 #| fig-height: 10
 
-ggplot(cooccurrence, aes(variable_2, variable_1, fill = buckets_n)) +
+p <- ggplot(cooccurrence, aes(variable_2, variable_1, fill = buckets_n)) +
   geom_tile(colour = "white", linewidth = 0.2) +
-  geom_text(
-    aes(label = scales::label_number(
-      accuracy = 0.1,
-      scale_cut = scales::cut_short_scale()
-    )(buckets_n)),
-    size = 2.3
-  ) +
-  scale_fill_viridis_c(
-    trans = "sqrt",
-    begin = 0.35,
-    end = 0.95,
-    labels = scales::label_number(scale_cut = scales::cut_short_scale())
-  ) +
+  geom_text(aes(label = scales::label_number(accuracy = 0.1, scale_cut = scales::cut_short_scale())(buckets_n)), size = 2.3) +
+  scale_fill_viridis_c(trans = "sqrt", begin = 0.35, end = 0.95,
+                       labels = scales::label_number(scale_cut = scales::cut_short_scale())) +
   coord_equal() +
   labs(x = NULL, y = NULL, fill = "Paired buckets") +
   theme_bw() +
-  theme(
-    axis.text.x = element_text(angle = 45, hjust = 1),
-    panel.grid = element_blank()
-  )
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank())
+
+ggsave(file.path(results_dir, "cooccurrence.png"), p, width = 12, height = 10, dpi = 300)
+p
 ```
 
-
-## Correlations Spearman
-
-Pooled Spearman correlations between five-minute means, using pairwise complete observations.
+## Spearman correlations
 
 ```{r}
-sp_correlation_matrix <- trigger_5min_wide |>
+sp_correlation_matrix <- trigger_5min |>
   select(all_of(variables)) |>
   cor(method = "spearman", use = "pairwise.complete.obs")
 
-sp_correlations_long <- sp_correlation_matrix |>
-  as_tibble(rownames = "variable_1") |>
-  pivot_longer(-variable_1, names_to = "variable_2", values_to = "rho") |>
-  mutate(
-    variable_1 = factor(variable_1, levels = rev(variables)),
-    variable_2 = factor(variable_2, levels = variables))
+sp_correlations <- matrix_long(sp_correlation_matrix, "spearman")
 ```
 
 ```{r}
 #| fig-width: 12
 #| fig-height: 10
 
-ggplot(sp_correlations_long, aes(variable_2, variable_1, fill = rho)) +
+p <- ggplot(sp_correlations, aes(variable_2, variable_1, fill = spearman)) +
   geom_tile(colour = "white", linewidth = 0.2) +
-  geom_text(aes(label = sprintf("%.2f", rho)), size = 2.3) +
-  scale_fill_gradient2(
-    low = "#2166AC", mid = "white", high = "#B2182B",
-    midpoint = 0, limits = c(-1, 1), na.value = "grey90"
-  ) +
+  geom_text(aes(label = if_else(is.finite(spearman), sprintf("%.2f", spearman), "")), size = 2.3) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0,
+                       limits = c(-1, 1), na.value = "grey90") +
   coord_equal() +
   labs(x = NULL, y = NULL, fill = "Spearman ρ") +
   theme_bw() +
-  theme(
-    axis.text.x = element_text(angle = 45, hjust = 1),
-    panel.grid = element_blank())
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank())
+
+ggsave(file.path(results_dir, "spearman_correlations.png"), p, width = 12, height = 10, dpi = 300)
+p
 ```
 
-## Correlations Pearson
-
-Pooled Pearson correlations between five-minute means, using pairwise complete observations.
+## Pearson correlations
 
 ```{r}
-pe_correlation_matrix <- trigger_5min_wide |>
+pe_correlation_matrix <- trigger_5min |>
   select(all_of(variables)) |>
   cor(method = "pearson", use = "pairwise.complete.obs")
 
-pe_correlation_long <- pe_correlation_matrix |>
-  as_tibble(rownames = "variable_1") |>
-  pivot_longer(-variable_1, names_to = "variable_2", values_to = "rho") |>
-  mutate(
-    variable_1 = factor(variable_1, levels = rev(variables)),
-    variable_2 = factor(variable_2, levels = variables)
-  )
+pe_correlations <- matrix_long(pe_correlation_matrix, "pearson")
 ```
 
 ```{r}
 #| fig-width: 12
 #| fig-height: 10
 
-ggplot(pe_correlation_long, aes(variable_2, variable_1, fill = rho)) +
+p <- ggplot(pe_correlations, aes(variable_2, variable_1, fill = pearson)) +
   geom_tile(colour = "white", linewidth = 0.2) +
-  geom_text(aes(label = sprintf("%.2f", rho)), size = 2.3) +
-  scale_fill_gradient2(
-    low = "#2166AC", mid = "white", high = "#B2182B",
-    midpoint = 0, limits = c(-1, 1), na.value = "grey90"
-  ) +
+  geom_text(aes(label = if_else(is.finite(pearson), sprintf("%.2f", pearson), "")), size = 2.3) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0,
+                       limits = c(-1, 1), na.value = "grey90") +
   coord_equal() +
   labs(x = NULL, y = NULL, fill = "Pearson r") +
   theme_bw() +
-  theme(
-    axis.text.x = element_text(angle = 45, hjust = 1),
-    panel.grid = element_blank())
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank())
+
+ggsave(file.path(results_dir, "pearson_correlations.png"), p, width = 12, height = 10, dpi = 300)
+p
 ```
 
-```{r}
-log_variables <- c(
-  "pm1", "pm25", "pm10",
-  "pc03", "pc05", "pc1", "pc25", "pc5", "pc10",
-  "light", "step", "cal"
-)
+### Log-transformed measurements
 
-pe_correlation_log_matrix <- trigger_5min_wide |>
+PM/PC, light, steps and calories are log1p-transformed; all other measurements are unchanged.
+
+```{r}
+pe_correlation_log_matrix <- trigger_5min |>
   select(all_of(variables)) |>
   mutate(across(all_of(log_variables), log1p)) |>
   cor(method = "pearson", use = "pairwise.complete.obs")
 
-pe_correlation_log_long <- pe_correlation_log_matrix |>
-  as_tibble(rownames = "variable_1") |>
-  pivot_longer(-variable_1, names_to = "variable_2", values_to = "rho") |>
-  mutate(
-    variable_1 = factor(variable_1, levels = rev(variables)),
-    variable_2 = factor(variable_2, levels = variables)
-  )
+pe_correlations_log <- matrix_long(pe_correlation_log_matrix, "pearson_log")
 ```
 
 ```{r}
 #| fig-width: 12
 #| fig-height: 10
 
-ggplot(pe_correlation_log_long, aes(variable_2, variable_1, fill = rho)) +
+p <- ggplot(pe_correlations_log, aes(variable_2, variable_1, fill = pearson_log)) +
   geom_tile(colour = "white", linewidth = 0.2) +
-  geom_text(aes(label = sprintf("%.2f", rho)), size = 2.3) +
-  scale_fill_gradient2(
-    low = "#2166AC", mid = "white", high = "#B2182B",
-    midpoint = 0, limits = c(-1, 1), na.value = "grey90"
-  ) +
+  geom_text(aes(label = if_else(is.finite(pearson_log), sprintf("%.2f", pearson_log), "")), size = 2.3) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0,
+                       limits = c(-1, 1), na.value = "grey90") +
   coord_equal() +
-  labs(x = NULL, y = NULL, fill = "Pearson r (logp1)") +
+  labs(x = NULL, y = NULL, fill = "Pearson r (log1p)") +
   theme_bw() +
-  theme(
-    axis.text.x = element_text(angle = 45, hjust = 1),
-    panel.grid = element_blank())
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid = element_blank())
+
+ggsave(file.path(results_dir, "pearson_log_correlations.png"), p, width = 12, height = 10, dpi = 300)
+p
 ```
 
+### Effect of log transformation
+
+Compare Pearson and Spearman coefficients for unique pairs containing exactly one transformed variable. Closer agreement is descriptive and does not establish linearity or improved model fit.
 
 ```{r}
-comparison <- sp_correlations_long %>% rename(spearman = rho) %>%
-  left_join(pe_correlation_long %>% rename(pearson = rho),
-            by = join_by(variable_1, variable_2)) %>%
-  left_join(pe_correlation_log_long %>% rename(log_pearson = rho),
-            by = join_by(variable_1, variable_2)) %>%
-  filter(as.character(variable_1) > as.character(variable_2),
-                     xor(variable_1 %in% log_variables, variable_2 %in% log_variables)) %>%
-  mutate(diff_pearson = abs(spearman - pearson),
-         diff_logpearson = abs(spearman - log_pearson))
+correlations <- cooccurrence |>
+  left_join(sp_correlations, by = c("variable_1", "variable_2")) |>
+  left_join(pe_correlations, by = c("variable_1", "variable_2")) |>
+  left_join(pe_correlations_log, by = c("variable_1", "variable_2"))
+
+write_tsv(correlations, file.path(results_dir, "measurement_correlations.tsv"))
+
+comparison <- correlations |>
+  filter(match(variable_1, variables) < match(variable_2, variables),
+         xor(variable_1 %in% log_variables, variable_2 %in% log_variables),
+         if_all(c(spearman, pearson, pearson_log), is.finite)) |>
+  mutate(diff_pearson = abs(spearman - pearson), diff_logpearson = abs(spearman - pearson_log))
+
+comparison |> summarise(pairs_n = n(), closer_after_log_pct = 100 * mean(diff_logpearson < diff_pearson),
+                         median_difference_original = median(diff_pearson), median_difference_log = median(diff_logpearson))
 ```
 
 ```{r}
-ggplot(comparison, aes(x = diff_pearson, y = diff_logpearson)) + 
-  geom_abline(slope = 1, intercept = 0,
-              linetype = "dashed", colour = "grey50") +
+#| fig-width: 6
+#| fig-height: 6
+#| fig-cap: "Each point represents one variable pair. Points below the dashed line indicate closer agreement between Pearson and Spearman correlations after transformation."
+
+p <- ggplot(comparison, aes(diff_pearson, diff_logpearson)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey50") +
   geom_point(colour = "#0072B2", alpha = 0.65, size = 2) +
   coord_equal() +
-  labs(
-    x = "|Pearson − Spearman|: original data",
-    y = "|Pearson − Spearman|: log-transformed data",
-    caption = "Each point represents one variable pair. Points below the dashed line indicate closer agreement after transformation."
-  ) +
+  labs(x = "|Pearson − Spearman|: original data", y = "|Pearson − Spearman|: log-transformed data") +
   theme_bw() +
   theme(panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "log_transformation_comparison.png"), p, width = 6, height = 6, dpi = 300)
+p
 ```
 
-## Particulate matter PCA
+## Redundancy across temporal resolutions
 
-PCA of log-transformed, standardized PM/PC measurements, using complete five-minute buckets.
+Compare five-minute, hourly and daily means. Hourly means require at least four valid five-minute buckets per variable; daily means require at least 16 qualifying hours with at least three valid buckets each. Models are fitted independently at each resolution.
 
 ```{r}
-particle_variables <- c(
-  "pm1", "pm25", "pm10",
-  "pc03", "pc05", "pc1", "pc25", "pc5", "pc10"
-)
+if(!exists("trigger_hourly_wide_4_cor")) trigger_hourly_wide_4_cor <- triggerR$read_hourly(
+  tables = sources, format = "wide", only_mean = TRUE, min_5min = 4)
 
-particle_data <- trigger_5min_wide |>
-  select(userId, bucket_5min, all_of(particle_variables)) |>
-  filter(if_all(all_of(particle_variables), ~ is.finite(.x) & .x >= 0)) |>
-  mutate(across(all_of(particle_variables), log1p))
+if(!exists("trigger_daily_wide_16_3_cor")) trigger_daily_wide_16_3_cor <- triggerR$read_daily(
+  tables = sources, format = "wide", only_mean = TRUE, min_hours = 16, min_5min = 3)
 
-particle_pca <- particle_data |>
-  select(all_of(particle_variables)) |>
-  prcomp(center = TRUE, scale. = TRUE)
+redundancy_vars <- c(particle_variables, "step", "cal")
+trigger_hourly <- trigger_hourly_wide_4_cor |>
+  triggerR$drop_future() |>
+  filter(as.Date(hour_ts, tz = "UTC") > start_date, as.Date(hour_ts, tz = "UTC") < end_date) |>
+  select(userId, hour_ts, all_of(redundancy_vars))
 
-tibble(
-  buckets_n = nrow(particle_data),
-  participants_n = n_distinct(particle_data$userId)
-)
+trigger_daily <- trigger_daily_wide_16_3_cor |>
+  triggerR$drop_future() |>
+  filter(date > start_date, date < end_date) |>
+  select(userId, date, all_of(redundancy_vars))
+
+resolution_data <- list(`5 min` = trigger_5min, Hourly = trigger_hourly, Daily = trigger_daily)
+```
+
+### Particulate matter PCA
+
+PCA of log1p-transformed, standardized PM/PC measurements, using complete observations at each resolution.
+
+```{r}
+particle_data <- map(resolution_data, \(data) {
+  data |>
+    select(userId, all_of(particle_variables)) |>
+    filter(if_all(all_of(particle_variables), ~ is.finite(.x) & .x >= 0))
+})
+
+particle_coverage <- imap(particle_data, \(data, resolution) {
+  tibble(resolution, observations_n = nrow(data), participants_n = n_distinct(data$userId))
+}) |> list_rbind()
+
+particle_pcas <- map(particle_data, \(data) {
+  pca <- data |>
+    select(all_of(particle_variables)) |>
+    mutate(across(everything(), log1p)) |>
+    prcomp(center = TRUE, scale. = TRUE, retx = FALSE)
+  if(sum(pca$rotation[, 1]) < 0) pca$rotation[, 1] <- -pca$rotation[, 1]
+  pca
+})
+
+particle_coverage
 ```
 
 ### Explained variance
 
 ```{r}
-particle_variance <- tibble(
-  component = factor(
-    paste0("PC", seq_along(particle_pca$sdev)),
-    levels = paste0("PC", seq_along(particle_pca$sdev))
-  ),
-  variance = particle_pca$sdev^2 / sum(particle_pca$sdev^2)
-) |>
-  mutate(cumulative = cumsum(variance))
+variance_comparison <- imap(particle_pcas, \(pca, resolution) {
+  tibble(resolution, component = paste0("PC", seq_along(pca$sdev)),
+         variance = pca$sdev^2 / sum(pca$sdev^2), cumulative = cumsum(variance))
+}) |> list_rbind() |>
+  mutate(resolution = factor(resolution, levels = names(particle_pcas)),
+         component = factor(component, levels = paste0("PC", seq_along(particle_variables)))) |>
+  left_join(particle_coverage, by = "resolution")
 
-particle_variance
-```
-
-### Component loadings
-
-Weights of each measurement in the first three components.
-
-```{r}
-particle_loadings <- particle_pca$rotation |>
-  as_tibble(rownames = "variable") |>
-  pivot_longer(c(PC1, PC2, PC3),
-               names_to = "component", values_to = "loading") |>
-  select(variable, component, loading) |>
-  mutate(variable = factor(variable, levels = rev(particle_variables)))
+write_tsv(variance_comparison, file.path(results_dir, "particle_pca_variance.tsv"))
+variance_comparison |> filter(component %in% c("PC1", "PC2", "PC3")) |> knitr::kable(digits = 3)
 ```
 
 ```{r}
 #| fig-width: 10
 #| fig-height: 5
 
-ggplot(particle_loadings, aes(loading, variable, fill = component)) +
+p <- ggplot(variance_comparison, aes(component, variance, fill = resolution)) +
   geom_col(show.legend = FALSE) +
-  geom_vline(xintercept = 0, colour = "grey40") +
-  facet_wrap(~ component, nrow = 1) +
-  scale_fill_brewer(palette = "Set1") +
-  labs(x = "Loading", y = NULL) +
-  theme_bw() +
-  theme(panel.grid.major.y = element_blank(),
-        panel.grid.minor = element_blank())
-```
-
-## Hourly and daily redundancy
-
-Separate PCAs of log-transformed, standardized PM/PC measurements.
-
-```{r}
-if (!exists("trigger_hour_wide"))
-  trigger_hour_wide <- triggerR$drop_future(
-    triggerR$read_hourly(format = "wide", only_mean = TRUE, min_5min = 4))
-
-if (!exists("trigger_day_wide"))
-  trigger_day_wide <- triggerR$drop_future(
-    triggerR$read_daily(format = "wide", only_mean = TRUE,
-                       min_hours = 16, min_5min = 3))
-```
-
-### Particulate matter PCA
-
-```{r}
-particle_pcas <- list(
-  `5 min` = particle_pca,
-  Hourly = trigger_hour_wide |>
-    select(all_of(particle_variables)) |>
-    filter(if_all(everything(), ~ is.finite(.x) & .x >= 0)) |>
-    mutate(across(everything(), log1p)) |>
-    prcomp(center = TRUE, scale. = TRUE),
-  Daily = trigger_day_wide |>
-    select(all_of(particle_variables)) |>
-    filter(if_all(everything(), ~ is.finite(.x) & .x >= 0)) |>
-    mutate(across(everything(), log1p)) |>
-    prcomp(center = TRUE, scale. = TRUE)
-)
-
-variance_comparison <- imap_dfr(particle_pcas, \(pca, resolution) {
-  tibble(
-    resolution = resolution,
-    component = paste0("PC", seq_along(pca$sdev)),
-    variance = pca$sdev^2 / sum(pca$sdev^2)
-  ) |>
-    mutate(cumulative = cumsum(variance))
-}) |>
-  mutate(resolution = factor(resolution, levels = names(particle_pcas)))
-
-variance_comparison |>
-  filter(component %in% c("PC1", "PC2", "PC3")) |>
-  knitr::kable(digits = 3)
-```
-
-```{r}
-#| fig-width: 10
-#| fig-height: 5
-
-ggplot(variance_comparison, aes(component, variance, fill = resolution)) +
-  geom_col(show.legend = FALSE) +
+  geom_line(aes(y = cumulative, group = 1), colour = "grey25") +
+  geom_point(aes(y = cumulative), colour = "grey25", size = 1.5) +
   facet_wrap(~ resolution, nrow = 1) +
   scale_fill_brewer(palette = "Set1") +
-  scale_y_continuous(labels = scales::label_percent()) +
+  scale_y_continuous(labels = scales::label_percent(), limits = c(0, 1)) +
   labs(x = NULL, y = "Explained variance") +
   theme_bw() +
   theme(panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "particle_pca_variance.png"), p, width = 10, height = 5, dpi = 300)
+p
 ```
 
 ### Component loadings
 
-Component signs are aligned with the five-minute PCA for comparison.
+The first three components are compared across resolutions. Signs are aligned with the five-minute PCA; components are compared by rank, without matching or rotating component axes.
 
 ```{r}
-loadings_comparison <- imap_dfr(particle_pcas, \(pca, resolution) {
-  weights <- pca$rotation[, 1:2, drop = FALSE]
-  reference <- particle_pca$rotation[rownames(weights), 1:2, drop = FALSE]
+loadings_comparison <- imap(particle_pcas, \(pca, resolution) {
+  weights <- pca$rotation[, 1:3, drop = FALSE]
+  reference <- particle_pcas[["5 min"]]$rotation[rownames(weights), 1:3, drop = FALSE]
   direction <- ifelse(colSums(weights * reference) < 0, -1, 1)
-
   sweep(weights, 2, direction, "*") |>
     as_tibble(rownames = "variable") |>
     pivot_longer(-variable, names_to = "component", values_to = "loading") |>
     mutate(resolution = resolution)
-}) |>
-  mutate(
-    resolution = factor(resolution, levels = names(particle_pcas)),
-    variable = factor(variable, levels = rev(particle_variables))
-  )
+}) |> list_rbind() |>
+  mutate(resolution = factor(resolution, levels = names(particle_pcas)),
+         variable = factor(variable, levels = rev(particle_variables)))
+
+write_tsv(loadings_comparison, file.path(results_dir, "particle_pca_loadings.tsv"))
 ```
 
 ```{r}
 #| fig-width: 12
-#| fig-height: 8
+#| fig-height: 10
 
-ggplot(loadings_comparison, aes(loading, variable, fill = resolution)) +
+p <- ggplot(loadings_comparison, aes(loading, variable, fill = resolution)) +
   geom_col(show.legend = FALSE) +
   geom_vline(xintercept = 0, colour = "grey50") +
   facet_grid(component ~ resolution) +
   scale_fill_brewer(palette = "Set1") +
   labs(x = "Loading", y = NULL) +
   theme_bw() +
-  theme(panel.grid.major.y = element_blank(),
-        panel.grid.minor = element_blank())
+  theme(panel.grid.major.y = element_blank(), panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "particle_pca_loadings.png"), p, width = 12, height = 10, dpi = 300)
+p
 ```
 
 ### Steps and calories
 
-Correlations between mean step and calorie measurements at each resolution.
+Correlations between step and calorie means at each resolution, using the same paired observations for all three coefficients.
 
 ```{r}
-activity_correlations <- imap_dfr(
-  list(`5 min` = trigger_5min_wide,
-       Hourly = trigger_hour_wide,
-       Daily = trigger_day_wide),
-  \(data, resolution) {
-    paired <- data |>
-      select(step, cal) |>
-      filter(if_all(everything(), ~ is.finite(.x) & .x >= 0))
+activity_correlations <- imap(resolution_data, \(data, resolution) {
+  paired <- data |> select(userId, step, cal) |> filter(if_all(c(step, cal), ~ is.finite(.x) & .x >= 0))
+  tibble(resolution, paired_n = nrow(paired), participants_n = n_distinct(paired$userId),
+         pearson = cor(paired$step, paired$cal), pearson_log = cor(log1p(paired$step), log1p(paired$cal)),
+         spearman = cor(paired$step, paired$cal, method = "spearman"))
+}) |> list_rbind()
 
-    tibble(
-      resolution = resolution,
-      paired_n = nrow(paired),
-      pearson = cor(paired$step, paired$cal),
-      pearson_log = cor(log1p(paired$step), log1p(paired$cal)),
-      spearman = cor(paired$step, paired$cal, method = "spearman")
-    )
-  }
-)
-
-activity_correlations |>
-  knitr::kable(digits = 3)
+write_tsv(activity_correlations, file.path(results_dir, "activity_correlations.tsv"))
+activity_correlations |> knitr::kable(digits = 3)
 ```
+

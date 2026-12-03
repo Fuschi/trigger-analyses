@@ -1,22 +1,27 @@
-
 ---
 title: "UTCI exploration"
+format:
+  html:
+    toc: true
+    code-fold: true
 editor: source
 ---
 
 ```{r}
-#| include: false
-
-knitr::opts_knit$set(
-  root.dir = "/home/PERSONALE/alessandro.fuschi2/TRIGGER/trigger-analyses")
-```
-
-```{r, message=FALSE}
+#| message: false
 library(tidyverse)
 
 triggerR <- new.env()
 walk(list.files("R", full.names = TRUE, pattern = "\\.R$"), ~ source(.x, local = triggerR))
+
+results_dir <- "results/utci_exploration"
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+
+study_start <- as.Date("2025-03-01")
+study_end <- as.Date(Sys.time(), tz = "UTC")
 ```
+
+## Data loading
 
 ```{r}
 cities <- tribble(
@@ -28,18 +33,23 @@ cities <- tribble(
 )
 
 utci_daily <- triggerR$read_utci_daily() |>
-  inner_join(cities, by = c("grid_latitude", "grid_longitude"))
+  inner_join(cities, by = c("grid_latitude", "grid_longitude")) |>
+  filter(date > study_start, date < study_end)
 
 utci_hourly <- triggerR$read_utci_hourly() |>
   inner_join(cities, by = c("grid_latitude", "grid_longitude"))
 
-trigger_hourly <- triggerR$read_hourly()
+time_col <- intersect(c("hour_ts", "time", "datetime", "minute_ts"), names(utci_hourly))
+if (length(time_col)) {
+  utci_hourly <- utci_hourly |>
+    mutate(date = as.Date(.data[[time_col[[1]]]], tz = "UTC")) |>
+    filter(date > study_start, date < study_end)
+}
 ```
 
-```{r}
-#| fig-width: 13
-#| fig-height: 8
+## Daily UTCI trends
 
+```{r}
 stress_bands <- tibble(
   stress = c("Extreme cold", "Very strong cold", "Strong cold", "Moderate cold", "Slight cold",
              "No thermal stress", "Moderate heat", "Strong heat", "Very strong heat", "Extreme heat"),
@@ -55,52 +65,73 @@ stress_colors <- c(
   "Moderate heat" = "#FDBA74", "Strong heat" = "#FB923C",
   "Very strong heat" = "#EA580C", "Extreme heat" = "#B91C1C"
 )
+```
 
-ggplot(utci_daily, aes(x = date)) +
-  geom_rect(data = stress_bands, aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = stress),
+```{r}
+#| fig-width: 13
+#| fig-height: 8
+
+p <- ggplot(utci_daily, aes(date)) +
+  geom_rect(data = stress_bands,
+            aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = stress),
             inherit.aes = FALSE, alpha = 0.25) +
   geom_ribbon(aes(ymin = utci_min, ymax = utci_max), fill = "#A6CEE3", alpha = 0.4) +
-  geom_line(aes(y = utci_mean), color = "#1F78B4", linewidth = 0.5) +
+  geom_line(aes(y = utci_mean), colour = "#1F78B4", linewidth = 0.5) +
   facet_wrap(~ city, ncol = 2) +
   scale_fill_manual(values = stress_colors, name = "Thermal stress") +
   scale_x_date(date_breaks = "3 months", date_labels = "%b %Y") +
   scale_y_continuous(breaks = c(-27, -13, 0, 9, 26, 32, 38, 46)) +
   coord_cartesian(ylim = c(-30, 48)) +
-  labs(x = NULL, y = "UTCI (°C)", title = "Daily UTCI trends across study cities",
+  labs(x = NULL, y = "UTCI (°C)",
+       title = "Daily UTCI trends across study cities",
        subtitle = "Daily mean (line), minimum–maximum range (shaded area) and thermal stress classes (background)") +
   guides(fill = guide_legend(nrow = 2, byrow = TRUE, override.aes = list(alpha = 0.7))) +
   theme_bw() +
   theme(axis.text.x = element_text(angle = 45, hjust = 1),
-        legend.position = "bottom", legend.text = element_text(size = 8),
+        legend.position = "bottom",
+        legend.text = element_text(size = 8),
         panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "utci_daily_trends.png"), p, width = 13, height = 8, dpi = 300)
+p
 ```
 
+## Thermal stress distribution
+
+```{r}
+utci_stress <- utci_hourly |>
+  mutate(stress = cut(utci,
+                      breaks = c(-Inf, -40, -27, -13, 0, 9, 26, 32, 38, 46, Inf),
+                      labels = stress_bands$stress,
+                      right = FALSE))
+
+stress_counts <- utci_stress |>
+  filter(!is.na(stress)) |>
+  count(city, stress, name = "hours_n", .drop = FALSE) |>
+  group_by(city) |>
+  mutate(percentage = 100 * hours_n / sum(hours_n)) |>
+  ungroup()
+
+write_tsv(stress_counts, file.path(results_dir, "utci_stress_distribution.tsv"))
+```
 
 ```{r}
 #| label: fig-utci-stress-distribution
 #| fig-width: 12
 #| fig-height: 8
 
-utci_stress <- utci_hourly |>
-  mutate(
-    stress = cut(utci, breaks = c(-Inf, -40, -27, -13, 0, 9, 26, 32, 38, 46, Inf),
-                 labels = stress_bands$stress, right = FALSE)
-  )
-
-stress_counts <- utci_stress |>
-  filter(!is.na(stress)) |>
-  count(city, stress, .drop = FALSE) |>
-  group_by(city) |>
-  mutate(percentage = 100 * n / sum(n)) |>
-  ungroup()
-
-ggplot(stress_counts, aes(x = stress, y = n, fill = stress)) +
+p <- ggplot(stress_counts, aes(stress, percentage, fill = stress)) +
   geom_col(width = 0.8) +
   facet_wrap(~ city, ncol = 2) +
   coord_flip() +
   scale_fill_manual(values = stress_colors, guide = "none") +
-  scale_y_continuous(labels = scales::label_comma()) +
-  labs(x = NULL, y = "Number of hours", title = "Thermal stress distribution across study cities") +
+  scale_y_continuous(labels = scales::label_number(suffix = "%")) +
+  labs(x = NULL, y = "Hourly observations (%)",
+       title = "Thermal stress distribution across study cities") +
   theme_bw() +
-  theme(panel.grid.major.y = element_blank())
+  theme(panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank())
+
+ggsave(file.path(results_dir, "utci_stress_distribution.png"), p, width = 12, height = 8, dpi = 300)
+p
 ```

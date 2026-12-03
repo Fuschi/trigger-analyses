@@ -12,62 +12,68 @@ editor: source
 ---
 
 ```{r}
-#| include: false
-knitr::opts_knit$set(root.dir = "/home/PERSONALE/alessandro.fuschi2/TRIGGER/trigger-analyses")
-```
-
-```{r}
 library(tidyverse)
 
 triggerR <- new.env()
 walk(list.files("R", full.names = TRUE, pattern = "\\.R$"), ~ source(.x, local = triggerR))
 
-gps_utci_hourly <- triggerR$read_gps_utci_hourly(resolution = "hourly", neighbours = 1) |>
-  mutate(date = as.Date(hour_ts, tz = "UTC"),
-         month = as.Date(lubridate::floor_date(hour_ts, "month")))
+results_dir <- "results/utci-wearable-exploration"
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+
+study_start <- as.Date("2025-03-01")
+study_end <- as.Date(Sys.time(), tz = "UTC")
+neighbours <- 1
 
 stress_levels <- c("Extreme cold", "Very strong cold", "Strong cold", "Moderate cold", "Slight cold",
                    "No thermal stress", "Moderate heat", "Strong heat", "Very strong heat", "Extreme heat")
-stress_colors <- c(
-  "Extreme cold" = "#1E3A8A", "Very strong cold" = "#2563EB",
-  "Strong cold" = "#60A5FA", "Moderate cold" = "#93C5FD",
-  "Slight cold" = "#DBEAFE", "No thermal stress" = "#D1D5DB",
-  "Moderate heat" = "#FDBA74", "Strong heat" = "#FB923C",
-  "Very strong heat" = "#EA580C", "Extreme heat" = "#B91C1C")
+stress_breaks <- c(-Inf, -40, -27, -13, 0, 9, 26, 32, 38, 46, Inf)
+stress_colors <- setNames(c("#1E3A8A", "#2563EB", "#60A5FA", "#93C5FD", "#DBEAFE", "#D1D5DB",
+                           "#FDBA74", "#FB923C", "#EA580C", "#B91C1C"), stress_levels)
+
+if (!exists("gps_utci_hourly")) gps_utci_hourly <- triggerR$read_gps_utci("hourly", neighbours = neighbours)
+if (!exists("gps_utci_daily")) gps_utci_daily <- triggerR$read_gps_utci("daily", neighbours = neighbours)
 
 gps_utci_hourly <- gps_utci_hourly |>
-  mutate(stress = cut(utci, breaks = c(-Inf, -40, -27, -13, 0, 9, 26, 32, 38, 46, Inf),
-                      labels = stress_levels, right = FALSE))
+  triggerR$drop_future() |>
+  mutate(date = as.Date(hour_ts, tz = "UTC"),
+         stress = cut(utci, breaks = stress_breaks, labels = stress_levels, right = FALSE)) |>
+  filter(date > study_start, date < study_end)
+
+gps_utci_daily <- gps_utci_daily |>
+  triggerR$drop_future() |>
+  filter(date > study_start, date < study_end)
 ```
 
 ## GPS–UTCI coverage
 
-Counts below refer to **participant-hours with a GPS observation**, not all hours in the study period. A GPS hour is assigned only when its grid cells satisfy the spatial rule; UTCI coverage additionally requires a non-missing UTCI value for the assigned grid point and hour.
+Coverage is calculated among participant-hours or participant-days with GPS observations. Spatial assignment requires a unique most frequently observed grid point and all observed cells within one grid step of it. UTCI availability additionally requires matching meteorological data.
 
 ```{r}
-coverage <- gps_utci_hourly |>
-  summarise(
-    participants = n_distinct(userId),
-    gps_hours = n(),
-    gps_assigned_hours = sum(gps_assigned, na.rm = TRUE),
-    gps_utci_hours = sum(gps_utci_available, na.rm = TRUE),
-    gps_assigned_pct = 100 * gps_assigned_hours / gps_hours,
-    gps_utci_pct = 100 * gps_utci_hours / gps_hours,
-    gps_utci_assigned_pct = 100 * gps_utci_hours / gps_assigned_hours)
+coverage <- imap(list(Hourly = gps_utci_hourly, Daily = gps_utci_daily), \(data, resolution) {
+  data |>
+    summarise(resolution = resolution,
+              participants_n = n_distinct(userId),
+              gps_periods_n = n(),
+              assigned_periods_n = sum(gps_assigned %in% TRUE),
+              matched_periods_n = sum(gps_utci_available %in% TRUE),
+              assigned_pct = 100 * assigned_periods_n / gps_periods_n,
+              matched_pct = 100 * matched_periods_n / gps_periods_n,
+              matched_of_assigned_pct = 100 * matched_periods_n / assigned_periods_n)
+}) |> list_rbind()
 
 print(coverage, width = Inf)
 ```
 
 ## Observed thermal stress
 
-These results describe **hours with both valid GPS grid assignment and UTCI**. They do not represent continuous individual exposure between GPS observations.
+Hourly UTCI describes the grid cell assigned to an observed GPS hour. It does not represent continuous personal exposure between GPS observations.
 
 ```{r}
 #| label: fig-stress
-#| fig-width: 11
-#| fig-height: 6
+#| fig-width: 9
+#| fig-height: 5
 
-gps_utci_hourly |>
+p <- gps_utci_hourly |>
   filter(gps_utci_available, !is.na(stress)) |>
   count(stress, .drop = FALSE) |>
   ggplot(aes(stress, n, fill = stress)) +
@@ -75,167 +81,181 @@ gps_utci_hourly |>
   coord_flip() +
   scale_fill_manual(values = stress_colors, guide = "none") +
   scale_y_continuous(labels = scales::label_comma()) +
-  labs(x = NULL, y = "Observed participant-hours",
-       title = "Thermal stress at observed GPS locations") +
+  labs(x = NULL, y = "Observed participant-hours", title = "Thermal stress at observed GPS locations") +
   theme_bw() +
   theme(panel.grid.major.y = element_blank())
+
+ggsave(file.path(results_dir, "hourly_thermal_stress.png"), p, width = 9, height = 5, dpi = 300)
+p
 ```
 
-## Hot days observed by GPS
+## Daily maximum UTCI
 
-A **hot observed day** is a participant-day with at least one matched GPS hour reaching 32 °C UTCI (strong heat stress). A day is not classified as cool merely because no hot hour was observed: GPS sampling may be sparse.
-
-```{r}
-gps_utci_daily <- triggerR$read_gps_utci("daily")
-```
+Daily UTCI summaries describe the available meteorological hours of the assigned grid cell for the entire UTC day, including hours without GPS observations. A maximum of at least 32 °C indicates that the assigned grid cell reached strong heat stress or above; it does not establish that the participant experienced that temperature.
 
 ```{r}
 #| label: fig-hot-days
 #| fig-width: 12
 #| fig-height: 5
 
-gps_utci_daily |>
-  filter(gps_utci_available) |>
+p <- gps_utci_daily |>
+  filter(gps_utci_available, is.finite(utci_max)) |>
   mutate(hot_day = utci_max >= 32) |>
   ggplot(aes(date, utci_max)) +
-  geom_point(aes(color = hot_day), alpha = 0.4, size = 1.2) +
-  geom_hline(yintercept = c(32, 38, 46), linetype = "dashed", color = "grey50") +
-  scale_color_manual(values = c("FALSE" = "#2C7FB8", "TRUE" = "#D95F0E"), guide = "none") +
-  labs(x = NULL, y = "Daily maximum UTCI (°C)",
-       title = "Maximum daily UTCI by participant",
+  geom_point(aes(colour = hot_day), alpha = 0.4, size = 1.2) +
+  geom_hline(yintercept = c(32, 38, 46), linetype = "dashed", colour = "grey50") +
+  scale_colour_manual(values = c("FALSE" = "#2C7FB8", "TRUE" = "#D95F0E"), guide = "none") +
+  labs(x = NULL, y = "Daily maximum UTCI (°C)", title = "Maximum daily UTCI at assigned GPS locations",
        subtitle = "Dashed thresholds: 32, 38 and 46 °C; each point is a participant-day") +
   theme_bw()
+
+ggsave(file.path(results_dir, "daily_maximum_utci.png"), p, width = 12, height = 5, dpi = 300)
+p
 ```
 
-## Sleep - UTCI & GPS Coverage
+## Sleep and UTCI coverage
+
+Daily UTCI on day *t* is linked to sleep duration recorded on day *t + 1*, using UTC calendar dates. This lag is an exploratory assumption rather than a reconstruction of individual sleep episodes. Zero sleep duration is retained as recorded.
 
 ```{r}
-#| label: utci-sleep-coverage
-
-sleep <- triggerR$.read_trigger_csv("sleep_tidy") |>
-  select(userId, date, sleepduration)
+sleep <- triggerR$.read_trigger_csv("sleep_tidy", columns = c("userId", "date", "sleepduration")) |>
+  filter(date > study_start, date < study_end, is.finite(sleepduration))
 
 utci_sleep <- gps_utci_daily |>
-  filter(gps_utci_available) |>
-  mutate(date = as.Date(date) + 1) |>
-  inner_join(sleep, by = c("userId", "date")) 
-```
+  filter(gps_utci_available, is.finite(utci_max)) |>
+  mutate(exposure_date = date, date = date + 1L) |>
+  inner_join(sleep, by = c("userId", "date"), relationship = "one-to-one") |>
+  mutate(stress = cut(utci_max, breaks = stress_breaks, labels = stress_levels, right = FALSE))
 
-```{r}
 utci_sleep |>
-  summarise(
-    participants = n_distinct(userId),
-    days = n_distinct(userId, date),
-    first_date = min(date),
-    last_date = max(date))
+  summarise(participants_n = n_distinct(userId), participant_days_n = n(),
+            first_sleep_date = if (n() > 0) min(date) else as.Date(NA),
+            last_sleep_date = if (n() > 0) max(date) else as.Date(NA))
 ```
 
+### GPS and sleep availability
+
+The calendar uses sleep dates: GPS availability refers to the previous day, regardless of spatial assignment or UTCI availability. Sleep availability requires a non-missing finite duration.
+
 ```{r}
-#| label: fig-gps-sleep-calendar
-#| fig-width: 14
-#| fig-height: 10
+accounts <- triggerR$read_trigger_accounts(columns = c("userId", "nationality"))
 
-#| label: fig-gps-sleep-calendar
-#| fig-width: 14
-#| fig-height: 10
+gps_days <- gps_utci_daily |>
+  transmute(userId, date = date + 1L) |>
+  filter(date > study_start, date < study_end) |>
+  distinct() |>
+  mutate(gps = TRUE)
 
-metadata <- triggerR$read_participant_metadata() |>
-  select(userId, nationality)
-
-gps_days <- gps_utci |> distinct(userId, date) |> mutate(gps = TRUE)
 sleep_days <- sleep |> distinct(userId, date) |> mutate(sleep = TRUE)
 
-calendar <- full_join(gps_days, sleep_days, by = c("userId", "date")) |>
-  left_join(metadata, by = "userId") |>
-  mutate(
-    gps = replace_na(gps, FALSE),
-    sleep = replace_na(sleep, FALSE),
-    coverage = case_when(gps & sleep ~ "GPS + Sleep", gps ~ "GPS only", sleep ~ "Sleep only")
-  )
+calendar <- full_join(gps_days, sleep_days, by = c("userId", "date"), relationship = "one-to-one") |>
+  left_join(accounts, by = "userId", relationship = "many-to-one") |>
+  mutate(nationality = replace_na(na_if(str_trim(nationality), ""), "Unknown"),
+         gps = replace_na(gps, FALSE), sleep = replace_na(sleep, FALSE),
+         coverage = case_when(gps & sleep ~ "GPS + Sleep", gps ~ "GPS only", sleep ~ "Sleep only"))
 
-order <- calendar |> distinct(userId, nationality) |> arrange(nationality, userId) |> pull(userId)
-calendar <- calendar |> mutate(userId = factor(userId, levels = rev(order)))
-nationality_tiles <- calendar |> distinct(userId, nationality) |> mutate(date = max(calendar$date) + 10)
+participant_order <- calendar |>
+  distinct(userId, nationality) |>
+  arrange(nationality, as.numeric(userId)) |>
+  pull(userId)
 
-ggplot(calendar, aes(date, userId)) +
+calendar <- calendar |> mutate(userId = factor(userId, levels = rev(participant_order)))
+nationality_tiles <- calendar |> distinct(userId, nationality) |> mutate(date = max(calendar$date) + 10L)
+```
+
+```{r}
+#| label: fig-gps-sleep-calendar
+#| fig-width: 14
+#| fig-height: 10
+
+p <- ggplot(calendar, aes(date, userId)) +
   geom_tile(aes(fill = coverage), width = 0.9, height = 0.9) +
-  scale_fill_manual(values = c("GPS + Sleep" = "#238B45", "GPS only" = "#3182BD", "Sleep only" = "#FDAE6B")) +
+  scale_fill_manual(values = c("GPS + Sleep" = "#238B45", "GPS only" = "#3182BD", "Sleep only" = "#FDAE6B"),
+                    name = "Availability") +
   ggnewscale::new_scale_fill() +
   geom_tile(data = nationality_tiles, aes(fill = nationality), width = 5, height = 1) +
   scale_fill_brewer(palette = "Set2", na.value = "grey80", name = "Nationality") +
   scale_x_date(date_breaks = "1 month", date_labels = "%b %Y", expand = expansion(mult = c(0, 0.01))) +
-  labs(x = NULL, y = "Participant", title = "GPS and sleep availability by participant and day") +
+  labs(x = "Sleep date (GPS on previous day)", y = "Participant", title = "GPS and sleep availability") +
   theme_bw() +
-  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), axis.text.y = element_text(size = 5),
         panel.grid = element_blank(), legend.position = "bottom")
+
+ggsave(file.path(results_dir, "gps_sleep_calendar.png"), p, width = 14, height = 10, dpi = 300)
+p
 ```
+
+### Thermal stress on days linked to sleep
 
 ```{r}
 #| label: fig-utci-sleep-stress
-#| fig-width: 10
+#| fig-width: 9
 #| fig-height: 5
 
-utci_sleep |>
-  mutate(stress = cut(utci_max,
-    breaks = c(-Inf, -40, -27, -13, 0, 9, 26, 32, 38, 46, Inf),
-    labels = stress_levels, right = FALSE)) |>
-  distinct(userId, date, stress) |>
+p <- utci_sleep |>
   count(stress, .drop = FALSE) |>
   ggplot(aes(stress, n, fill = stress)) +
   geom_col(width = 0.8) +
   coord_flip() +
   scale_fill_manual(values = stress_colors, guide = "none") +
   scale_y_continuous(labels = scales::label_comma()) +
-  labs(x = NULL, y = "Participant-days with GPS, UTCI and sleep",
-       title = "Thermal stress distribution on days with sleep data") +
+  labs(x = NULL, y = "Matched participant-days", title = "Previous-day maximum UTCI on days with sleep data") +
   theme_bw() +
   theme(panel.grid.major.y = element_blank())
+
+ggsave(file.path(results_dir, "utci_sleep_thermal_stress.png"), p, width = 9, height = 5, dpi = 300)
+p
 ```
+
+## Sleep duration and UTCI
 
 ```{r}
-quantile(utci_sleep$sleepduration, seq(0,1,.1))
+quantile(utci_sleep$sleepduration, probs = seq(0, 1, 0.1), na.rm = TRUE)
 ```
 
-```{r, fig.width=9, fig.height=4}
-utci_sleep |>
-  #filter(between(sleepduration, 0, 720)) |>
+### Sleep duration distribution
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4
+
+sleep_bins <- utci_sleep |>
   mutate(bin = cut_width(sleepduration, width = 60, boundary = 0, closed = "left")) |>
   group_by(bin) |>
-  summarise(n = n(), utci_max = mean(utci_max, na.rm = TRUE), .groups = "drop") |>
-  ggplot(aes(bin, n, fill = utci_max)) +
+  summarise(days_n = n(), mean_utci_max = mean(utci_max), .groups = "drop")
+
+p <- ggplot(sleep_bins, aes(bin, days_n, fill = mean_utci_max)) +
   geom_col() +
-  scale_fill_gradientn(
-    colours = c("#313695", "#4575B4", "#74ADD1", "#ABD9E9",
-                "#E0F3F8", "#FFFFBF", "#FEE090", "#FDAE61",
-                "#F46D43", "#D73027", "#A50026"),
-    name = "Mean daily max UTCI (°C)") +
-  labs(x = "Sleep duration (60-minute bins)", y = "Observations") +
+  scale_fill_gradientn(colours = rev(RColorBrewer::brewer.pal(11, "RdYlBu")),
+                       name = "Mean previous-day\nmax UTCI (°C)") +
+  labs(x = "Sleep duration (60-minute bins)", y = "Participant-days") +
   theme_bw() +
   theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1))
+
+ggsave(file.path(results_dir, "sleep_duration_distribution.png"), p, width = 9, height = 4, dpi = 300)
+p
 ```
+
+### Sleep duration vs previous-day maximum UTCI
+
+```{r}
+#| fig-width: 8
+#| fig-height: 5
+
+p <- ggplot(utci_sleep, aes(utci_max, sleepduration)) +
+  geom_point(alpha = 0.25, size = 0.8, colour = "steelblue") +
+  labs(x = "Previous-day maximum UTCI (°C)", y = "Sleep duration (min)") +
+  theme_bw()
+
+ggsave(file.path(results_dir, "utci_vs_sleep_duration.png"), p, width = 8, height = 5, dpi = 300)
+p
+```
+
+Pooled correlations are descriptive and do not account for repeated observations within participants, seasonal trends or confounding variables.
 
 ```{r}
 utci_sleep |>
-  ggplot(aes(x = utci_max, y = sleepduration)) +
-  geom_point()
-```
-
-
-```{r}
-utci_sleep |>
-  #filter(sleepduration <= 720) |>
-  summarise(pearson = cor(sleepduration, utci_max),
+  summarise(participant_days_n = n(), participants_n = n_distinct(userId),
+            pearson = cor(sleepduration, utci_max),
             spearman = cor(sleepduration, utci_max, method = "spearman"))
 ```
-
-
-
-
-
-
-
-
-
-
-
-
