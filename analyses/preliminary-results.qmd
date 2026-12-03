@@ -214,3 +214,100 @@ pm_hr_bins |>
   theme(panel.grid.minor = element_blank())
 ```
 
+```{r}
+## Four exploratory relationships
+
+humidex_colors <- c("#2c7bb6", "#74add1", "#abd9e9", "#ffffbf", "#fdae61", "#f46d43", "#d73027")
+
+# Hourly HR deviation, used for both Humidex and particle PC1
+hr_hourly <- wearable_hourly |>
+  filter(!is.na(heartrate)) |>
+  group_by(userId) |>
+  filter(n() >= 100) |>
+  mutate(hr_deviation = heartrate - mean(heartrate)) |>
+  ungroup()
+
+# Humidex vs hourly HR deviation
+humidex_hr_bins <- hr_hourly |>
+  mutate(humidex = ThermIndex::humidex(temperature, humidity)) |>
+  filter(!is.na(humidex)) |>
+  mutate(bin = floor(humidex / 2) * 2) |>
+  group_by(bin) |>
+  summarise(value = mean(hr_deviation), n = n(), n_users = n_distinct(userId), .groups = "drop") |>
+  filter(n >= 30, n_users >= 3)
+
+# Particle PC1 vs hourly HR deviation
+pc_hr_bins <- hr_hourly |>
+  filter(!is.na(particle_PC1)) |>
+  mutate(bin = floor(particle_PC1 / 2) * 2 ) |>
+  group_by(bin) |>
+  summarise(value = mean(hr_deviation), n = n(), n_users = n_distinct(userId), .groups = "drop") |>
+  filter(n >= 30, n_users >= 3)
+
+# Daily mean Humidex vs sleep duration on the following night
+humidex_sleep <- wearable_5min |>
+  select(userId, bucket_5min, temperature, humidity) |>
+  mutate(date = as.Date(bucket_5min, tz = "UTC"),
+         hour_ts = lubridate::floor_date(bucket_5min, "hour"),
+         humidex = ThermIndex::humidex(temperature, humidity)) |>
+  filter(!is.na(humidex)) |>
+  group_by(userId, date, hour_ts) |>
+  filter(n() >= min_5min) |>
+  ungroup() |>
+  group_by(userId, date) |>
+  filter(n_distinct(hour_ts) >= min_hours) |>
+  summarise(humidex = mean(humidex), .groups = "drop") |>
+  mutate(date = date + 1) |>
+  inner_join(sleep, by = c("userId", "date")) |>
+  filter(!is.na(sleepduration)) |>
+  group_by(userId) |>
+  filter(n() >= 10) |>
+  mutate(value = sleepduration - mean(sleepduration)) |>
+  ungroup() |>
+  mutate(bin = floor(humidex / 2) * 2) |>
+  group_by(bin) |>
+  summarise(value = mean(value), n = n(), n_users = n_distinct(userId), .groups = "drop") |>
+  filter(n >= 30, n_users >= 3)
+
+# Daily mean sound vs sleep duration on the following night
+sound_sleep <- wearable_daily |>
+  select(userId, date, sound_mean) |>
+  filter(!is.na(sound_mean)) |>
+  mutate(sound_db = sound_mean * 10, date = date + 1) |>
+  inner_join(sleep, by = c("userId", "date")) |>
+  filter(!is.na(sleepduration)) |>
+  group_by(userId) |>
+  filter(n() >= 10) |>
+  mutate(value = sleepduration - mean(sleepduration)) |>
+  ungroup() |>
+  mutate(bin = round(sound_db / 2.5) * 2.5) |>
+  group_by(bin) |>
+  summarise(value = mean(value), n = n(), n_users = n_distinct(userId), .groups = "drop") |>
+  filter(n >= 30, n_users >= 3)
+
+# Common plot function
+plot_bins <- function(data, x_label, y_label, title) {
+  ggplot(data, aes(bin, value, fill = bin)) +
+    geom_col() +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    geom_text(aes(label = paste0("n = ", n, "\nu = ", n_users),
+                  vjust = if_else(value >= 0, -0.3, 1.3)),
+              size = 2.5, lineheight = 0.9) +
+    scale_fill_gradientn(colours = humidex_colors, guide = "none") +
+    scale_y_continuous(expand = expansion(mult = c(0.2, 0.3))) +
+    labs(title = title, x = x_label, y = y_label) +
+    theme_bw() +
+    theme(panel.grid.minor = element_blank())
+}
+
+p1 <- plot_bins(humidex_hr_bins, "Hourly Humidex (2-unit bins)", "Mean HR deviation (bpm)", "Humidex and heart rate")
+p2 <- plot_bins(humidex_sleep, "Daily mean Humidex (2-unit bins)", "Mean sleep duration deviation", "Humidex and sleep")
+p3 <- plot_bins(sound_sleep, "Daily mean sound level (dB)", "Mean sleep duration deviation", "Sound and sleep")
+p4 <- plot_bins(pc_hr_bins, "Hourly particle PC1 score (2-unit bins)", "Mean HR deviation (bpm)", "Particle PC1 and heart rate")
+```
+
+
+```{r, fig.width=16, fig.height=8}
+ggpubr::ggarrange(p1, p2, p3, p4, ncol = 2, nrow = 2, align = "hv")
+```
+
